@@ -161,6 +161,9 @@ simply starts the lab's `setup_airgap_lab.sh`.
 | `Missing in Harbor: <repo>:<tag>` during import | The publish did not deliver that artifact. Compare with `build/components/*/hauler/` in the bundle on the services node. |
 | Import fails on the services node with a checksum error | The transfer was corrupted or the bundle changed after export; re-run the `bundle-export` phase (`hauler-lab run --reset-progress` then `run`). |
 | Pods cannot pull images in the lab | Compare `registries.yaml` on a node with the repository layout (`aif-images/<host>/...`). |
+| A step hangs for ~15 minutes, then the run fails with "unreachable" | A long-lived SSH session stalled (observed: packets of one established flow silently dropped on the path to AWS). `hauler-lab` enables SSH keep-alives and Ansible connection retries (`ANSIBLE_SSH_ARGS`, `ANSIBLE_SSH_RETRIES` override them); rerun the same command to resume. |
+| The same step hangs again after a restart | A stale SSH "master" connection from the earlier run is being reused. Find it with `ps -eo pid,cmd | grep "ssh: .*cp/"`, kill it, remove its socket in `~/.ansible/cp/`, rerun. |
+| First import fails with `unknown flag: --ca-file` | Old bundle built before the fix (Hauler 2.1.2 has no such flag). Re-export. |
 | Run stops with an AWS error | Fix the cause and run the same command again; completed phases are skipped. |
 
 ## Layout
@@ -189,16 +192,37 @@ testsuite/
 
 ## What is verified, and what is not
 
-Verified without AWS (this is what `selftest --e2e` and `offline` cover): the shim's argument
-handling and refusals; the export in the lab's bundle format using the lab's real `run.sh
-mirror-export`; the import and its verification against a local registry, including detection of
-a missing artifact and of a tampered bundle; and identical image and chart sets compared with
-the lab's `artifacts.yml` for `core` (38 images, 4 charts) and `suse` (41 lab images, all
-covered; one extra image comes from the Ollama chart's own `helm.sh/images` annotation).
+**Verified in the real lab (first AWS run, profile `core`, 2026-12-08):** with aif-airgap as the
+only payload, the lab's own phases ran to "Air-gap qualification completed successfully":
+export, upload of the 6.5 GB bundle, checksum verification and import on the services node
+(`aif-airgap load` + `publish --create-projects` into the private-CA Harbor, then the
+per-artifact check), the lab's configure (fail-closed RKE2 mirrors), isolation (nftables
+gate), Rancher upgrade to 2.15.3 and AIF 2.4.0 install from Harbor, and the verify phase. The
+lab's evidence shows the operator and UI running from
+`harbor.airgap.test/aif-images/ghcr.io/suse/aif-{operator,ui}:2.4.0` with the Helm releases
+deployed. All 42 AWS resources were destroyed afterwards.
 
-**Not yet verified, because it needs the real lab:** the import on the services node (remote
-tools, disk, Harbor API for `--create-projects`, private-CA TLS), and the lab's `configure`,
-`install`, `suse-apps` and `verify` phases consuming aif-airgap's artifacts. The first
-`hauler-lab run` is that test. aif-airgap's own `configure` and `install.sh` are not exercised by
-this hook, because the lab uses its own (they would need a second hook that replaces the lab's
-`install` phase).
+Bugs only the real lab could find (all fixed, with regression tests):
+
+* `hauler store copy` has no `--ca-file` in Hauler v2.1.2, so the first import failed. `publish`
+  now hands the CA to Hauler via `SSL_CERT_FILE`.
+* A build whose components contain no files (e.g. `extra-images` alone) aborted silently.
+* Ansible reused a dead SSH connection for ~15 minutes (see Troubleshooting); `hauler-lab` now
+  enables SSH keep-alives and connection retries.
+
+Verified without AWS (`selftest --e2e`, `offline`): the shim's argument handling and refusals;
+the export in the lab's bundle format using the lab's real `run.sh mirror-export`; the import and
+its verification against a local registry, including detection of a missing artifact and of a
+tampered bundle; and identical image and chart sets compared with the lab's `artifacts.yml` for
+`core` (38 images, 4 charts) and `suse` (41 lab images, all covered; one extra image comes from
+the Ollama chart's own `helm.sh/images` annotation).
+
+**Not yet verified:** profile `suse` in the real lab (Qdrant and Ollama deployment and probes);
+the import with Harbor credentials other than the lab's admin account; chatbot/vendor/GPU
+(unsupported). aif-airgap's own `configure` and `install.sh` are not exercised by this hook,
+because the lab uses its own (they would need a second hook that replaces the lab's `install`
+phase).
+
+**Timing and cost of the first run** (for planning): about 1 h 50 min wall clock from first
+provisioning to the end of verification, dominated by the upload of the bundle (about 35 minutes
+over a ~3 MB/s uplink) and the retries described above; a clean run is shorter.

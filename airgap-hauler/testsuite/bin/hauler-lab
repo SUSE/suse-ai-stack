@@ -168,6 +168,11 @@ cmd_selftest() { exec "${suite_dir}/tests/run.sh" "$@"; }
 
 # ---------------------------------------------------------------------------------------------
 lab_env() {
+  # Long-lived SSH sessions can stall silently on some network paths (packets of an established
+  # flow are dropped); without keep-alives Ansible then waits ~15 minutes for TCP to give up.
+  # Detect a dead session within about a minute and let Ansible reconnect.
+  export ANSIBLE_SSH_ARGS="${ANSIBLE_SSH_ARGS:--C -o ControlMaster=auto -o ControlPersist=60s -o ServerAliveInterval=15 -o ServerAliveCountMax=4}"
+  export ANSIBLE_SSH_RETRIES="${ANSIBLE_SSH_RETRIES:-5}"
   export AIF_AIRGAP_PROFILE="${profile}" AIF_AIRGAP_BASE_VARS="${base_vars}" \
          AIF_AIRGAP_TOFU_WORKSPACE="${workspace}" AIF_AIRGAP_RESOURCE_SUFFIX="${suffix}" \
          HAULER_TOOLKIT_DIR="${toolkit_dir}" HAULER_LAB_WORK="${work}"

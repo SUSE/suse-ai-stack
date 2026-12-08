@@ -71,5 +71,13 @@ check "UI extension chart is pulled from aif-system" \
   grep -q "^oci://localhost:${port}/aif-system/aif-ui$" <<<"${images}"
 check "install.sh is valid bash" bash -n "${OUT_DIR}/install.sh"
 
+echo "rebuild on an existing store, component without charts or files"
+(
+  export BUILD_DIR="${work}/b2" STORE_DIR="${work}/s2" DIST_DIR="${work}/d2"
+  "${root}/aif-airgap" --config "${config}" -c extra-images build --no-archive >"${work}/rebuild1.log" 2>&1 \
+    && "${root}/aif-airgap" --config "${config}" -c extra-images build --no-archive >"${work}/rebuild2.log" 2>&1
+) && { pass=$((pass+1)); echo "  ok   build twice on the same store succeeds"; } \
+  || { fail=$((fail+1)); echo "  FAIL build twice on the same store succeeds"; tail -5 "${work}/rebuild2.log" 2>/dev/null; }
+
 printf '\n%d passed, %d failed\n' "${pass}" "${fail}"
 ((fail == 0))

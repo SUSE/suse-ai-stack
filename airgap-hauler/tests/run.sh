@@ -125,6 +125,23 @@ curl() { printf 403; }
 check "create projects: other codes fail"      not bash -c "source '${AIRGAP_ROOT}/lib/common.sh'; source '${AIRGAP_ROOT}/lib/registry.sh'; $(declare -f curl); create_harbor_projects h u p '' https x"
 unset -f curl
 
+echo "publish with a private CA"
+fakebin="${TMP}/fakebin"; mkdir -p "${fakebin}"
+cat > "${fakebin}/hauler" <<'FAKE'
+#!/usr/bin/env bash
+# records the arguments and the CA variable of `store copy`
+case "$*" in *"store copy"*) printf 'ARGS=%s\nSSL_CERT_FILE=%s\n' "$*" "${SSL_CERT_FILE:-}" >> "${FAKE_LOG}" ;; esac
+exit 0
+FAKE
+chmod +x "${fakebin}/hauler"
+echo ca > "${TMP}/pub-ca.crt"
+export FAKE_LOG="${TMP}/fake-hauler.log"; : > "${FAKE_LOG}"
+env HAULER="${fakebin}/hauler" STORE_DIR="${TMP}/pub-store" AIRGAP_ROOT="${AIRGAP_ROOT}" \
+  "${AIRGAP_ROOT}/aif-airgap" publish harbor.test --ca-file "${TMP}/pub-ca.crt" >/dev/null 2>&1 || true
+check "publish: CA goes in via SSL_CERT_FILE"    grep -q "SSL_CERT_FILE=${TMP}/pub-ca.crt" "${FAKE_LOG}"
+check "publish: no unsupported --ca-file flag"   bash -c "! grep -q -- '--ca-file' '${FAKE_LOG}'"
+check "publish: copies to registry://harbor.test" grep -q 'registry://harbor.test' "${FAKE_LOG}"
+
 echo "configure (fixture build)"
 fx="${TMP}/fx"; mkdir -p "${fx}/build/components/demo/values" "${fx}/ca"
 printf 'demo\n' > "${fx}/build/components.txt"

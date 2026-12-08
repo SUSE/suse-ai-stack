@@ -239,9 +239,14 @@ check_store() {
     while IFS= read -r img; do
       if [[ -n "${IMAGE_PREFIX}" ]]; then printf '%s/%s\n' "${img%%/*}" "$(image_store_ref "${img}")"; else printf '%s\n' "${img}"; fi
     done < <(cat "${BUILD_DIR}"/components/*/images.lst 2>/dev/null)
-    yq -r '.spec.charts[]? | .rewrite + ":" + .version' "${BUILD_DIR}"/components/*/hauler/charts.yaml 2>/dev/null
-    yq -r '.spec.files[]? | "hauler/" + (.name // (.path | split("/") | .[-1])) + ":latest"' \
-      "${BUILD_DIR}"/components/*/hauler/files.yaml 2>/dev/null
+    # Components without charts or files have no such manifest: that is not an error.
+    local manifest
+    for manifest in "${BUILD_DIR}"/components/*/hauler/charts.yaml; do
+      if [[ -f "${manifest}" ]]; then yq -r '.spec.charts[]? | .rewrite + ":" + .version' "${manifest}"; fi
+    done
+    for manifest in "${BUILD_DIR}"/components/*/hauler/files.yaml; do
+      if [[ -f "${manifest}" ]]; then yq -r '.spec.files[]? | "hauler/" + (.name // (.path | split("/") | .[-1])) + ":latest"' "${manifest}"; fi
+    done
   )"
   actual="$("$(hauler_bin)" store info -s "${STORE_DIR}" -o json 2>/dev/null \
     | yq -p json -o yaml -r '.artifacts[] | select(.type == "image" or .type == "chart" or .type == "file") | .reference' \
@@ -363,7 +368,7 @@ cmd_publish() {
   local target="" args=() user="" passfile="" create=false ca="" scheme=https
   while (($#)); do
     case "$1" in
-      --ca-file) ca="$(readlink -f "$2")"; args+=(--ca-file "${ca}"); shift 2 ;;
+      --ca-file) ca="$(readlink -f "$2")"; shift 2 ;;
       --insecure) args+=(--insecure); shift ;;
       --plain-http) args+=(--plain-http); scheme=http; shift ;;
       --registry-user) user="$2"; shift 2 ;;
@@ -390,7 +395,14 @@ cmd_publish() {
     create_harbor_projects "${host}" "${user}" "${pass}" "${ca}" "${scheme}" "${projects[@]}"
   fi
   log "copying store to ${target}"
-  hauler store copy -s "${STORE_DIR}" "${args[@]}" "registry://${target}"
+  # Hauler's `store copy` has no CA flag (v2.1.2); Go reads a private CA from SSL_CERT_FILE.
+  # This replaces the system roots for the hauler process only, which is all it talks to here.
+  if [[ -n "${ca}" ]]; then
+    [[ -f "${ca}" ]] || die "CA file not found: ${ca}"
+    SSL_CERT_FILE="${ca}" hauler store copy -s "${STORE_DIR}" "${args[@]}" "registry://${target}"
+  else
+    hauler store copy -s "${STORE_DIR}" "${args[@]}" "registry://${target}"
+  fi
   ok "published to ${target}"
 }
 
