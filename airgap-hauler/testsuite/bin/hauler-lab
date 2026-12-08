@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+# hauler-lab: run the suse-ai-stack air-gap lab (branch suseai-882-air-gap-spike) with aif-airgap
+# as the payload. See testsuite/README.md.
+#
+# The lab itself lives on another branch and is never modified. This tool checks it out into a
+# separate, disposable git worktree, drops a replacement for the lab's payload script into that
+# worktree (testsuite/overlay) and then runs the lab's own setup_airgap_lab.sh there.
+set -euo pipefail
+
+suite_dir="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd)"
+toolkit_dir="$(cd -- "${suite_dir}/.." && pwd)"
+repo_dir="$(git -C "${toolkit_dir}" rev-parse --show-toplevel)"
+
+conf="${HAULER_LAB_CONF:-${suite_dir}/hauler-lab.conf}"
+if [[ -f "${conf}" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "${conf}"
+  set +a
+fi
+
+spike_ref="${HAULER_LAB_SPIKE_REF:-$(grep -v '^#' "${suite_dir}/SPIKE_REF" | head -n1)}"
+worktree="${HAULER_LAB_WORKTREE:-$(dirname "${repo_dir}")/$(basename "${repo_dir}").hauler-lab}"
+work="${HAULER_LAB_WORK:-${suite_dir}/work}"
+profile="${AIF_AIRGAP_PROFILE:-core}"
+base_vars="${AIF_AIRGAP_BASE_VARS:-${repo_dir}/extra_vars.yml}"
+# A dedicated workspace and resource suffix keep this lab apart from one created by running the
+# spike's setup_airgap_lab.sh directly (workspace suseai-882-airgap, suffix 882ag).
+workspace="${AIF_AIRGAP_TOFU_WORKSPACE:-suseai-hauler-airgap}"
+suffix="${AIF_AIRGAP_RESOURCE_SUFFIX:-hlag}"
+
+# shellcheck disable=SC1091
+source "${suite_dir}/lib/source-logins.sh"
+
+log()  { printf '\e[34m==>\e[0m %s\n' "$*" >&2; }
+ok()   { printf '\e[32m ok\e[0m %s\n' "$*" >&2; }
+warn() { printf '\e[33mWARN\e[0m %s\n' "$*" >&2; }
+die()  { printf '\e[31mERROR\e[0m %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<EOF
+Usage: hauler-lab [--profile core|suse] <command> [args]
+
+Without AWS (free):
+  offline            Render the profile with aif-airgap and compare it with the lab's own
+                     artifact list (images and charts). Run this first.
+  selftest           Unit and local end-to-end tests of the payload shim (no AWS, needs network)
+  prepare            Create/update the lab worktree and install the payload shim
+  worktree           Print the worktree path
+
+With AWS (billable, resumable, same flags as setup_airgap_lab.sh):
+  run [--skip-offline]      prepare, check, then provision and qualify the lab
+  run --prepare-only        validate and render configuration; no AWS resources are created
+  run --status              phase markers, endpoints and credentials
+  run --reset-progress      forget source/qualification markers (keeps infrastructure)
+  destroy                   guarded destroy of this testsuite's workspace
+  clean                     remove the worktree (refused while AWS resources are tracked)
+
+Settings (environment or testsuite/hauler-lab.conf):
+  AIF_AIRGAP_PROFILE=${profile}  (core | suse)       HAULER_LAB_SPIKE_REF=${spike_ref:0:12}
+  AIF_AIRGAP_BASE_VARS=${base_vars}
+  HAULER_LAB_WORKTREE=${worktree}
+  AIF_AIRGAP_TOFU_WORKSPACE=${workspace}   AIF_AIRGAP_RESOURCE_SUFFIX=${suffix}
+EOF
+}
+
+need() { local c; for c in "$@"; do command -v "${c}" >/dev/null 2>&1 || die "required command not found: ${c}"; done; }
+
+# ---------------------------------------------------------------------------------------------
+resolve_ref() {
+  git -C "${repo_dir}" rev-parse --verify --quiet "${spike_ref}^{commit}" \
+    || die "cannot resolve '${spike_ref}' in ${repo_dir}. Fetch it (git fetch origin suseai-882-air-gap-spike) or set HAULER_LAB_SPIKE_REF."
+}
+
+overlay_files() { (cd "${suite_dir}/overlay" && find . -type f | sed 's#^\./##' | sort); }
+
+cmd_prepare() {
+  need git
+  local sha f
+  sha="$(resolve_ref)"
+  if [[ -e "${worktree}/.git" ]]; then
+    local current; current="$(git -C "${worktree}" rev-parse HEAD)"
+    if [[ "${current}" != "${sha}" ]]; then
+      log "moving the worktree from ${current:0:12} to ${sha:0:12}"
+      while read -r f; do git -C "${worktree}" checkout -q -- "${f}" 2>/dev/null || true; done < <(overlay_files)
+      [[ -z "$(git -C "${worktree}" status --porcelain --untracked-files=no)" ]] \
+        || die "the worktree ${worktree} has local changes besides the payload shim; commit or discard them"
+      git -C "${worktree}" checkout -q --detach "${sha}"
+    fi
+  else
+    [[ ! -e "${worktree}" ]] || die "${worktree} exists but is not a git worktree"
+    log "creating worktree ${worktree} at ${sha:0:12} (branch suseai-882-air-gap-spike, detached)"
+    git -C "${repo_dir}" worktree add --detach "${worktree}" "${sha}" >/dev/null
+  fi
+  while read -r f; do
+    mkdir -p "$(dirname "${worktree}/${f}")"
+    cp -p "${suite_dir}/overlay/${f}" "${worktree}/${f}"
+  done < <(overlay_files)
+  if [[ -n "${HAULER_LAB_NODES:-}" ]]; then
+    [[ -f "${HAULER_LAB_NODES}" ]] || die "HAULER_LAB_NODES not found: ${HAULER_LAB_NODES}"
+    cp -p "${HAULER_LAB_NODES}" "${worktree}/airgap-lab/nodes.yml"
+  fi
+  printf 'commit=%s\nprepared=%s\n' "${sha}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "${worktree}/airgap-lab/.hauler-lab"
+  ok "worktree ready: ${worktree} (payload shim installed)"
+}
+
+lab_manifest() { # prints the path of the lab's artifacts.yml for the pinned commit
+  if [[ -f "${worktree}/airgap-lab/artifacts.yml" ]]; then
+    printf '%s' "${worktree}/airgap-lab/artifacts.yml"
+  else
+    mkdir -p "${work}"
+    git -C "${repo_dir}" show "$(resolve_ref):airgap-lab/artifacts.yml" > "${work}/lab-artifacts.yml"
+    printf '%s' "${work}/lab-artifacts.yml"
+  fi
+}
+
+# load_profile: reads profiles/<profile>.env into the *current* shell (exports the profile's settings)
+# and sets PROFILE_COMPONENTS.
+load_profile() {
+  # HAULER_PROFILE_DIR is read by the profile file (see profiles/suse.env).
+  # shellcheck disable=SC2034
+  local f="${suite_dir}/profiles/${profile}.env" HAULER_PROFILE_DIR="${suite_dir}/profiles" HAULER_PROFILE_COMPONENTS=""
+  [[ -f "${f}" ]] || die "unsupported profile '${profile}' (supported: $(cd "${suite_dir}/profiles" && ls ./*.env | sed 's#./##; s#.env##' | tr '\n' ' '))"
+  set -a
+  # shellcheck disable=SC1090
+  source "${f}"
+  set +a
+  PROFILE_COMPONENTS="${HAULER_PROFILE_COMPONENTS}"
+}
+
+# Blueprint fixtures of the lab (worktree if present, else exported from the pinned commit):
+# their chart values decide which images the lab applications really use.
+prepare_fixture_values() {
+  local fixtures="${worktree}/airgap-lab/fixtures/blueprints"
+  if [[ ! -d "${fixtures}" ]]; then
+    fixtures="${work}/lab-fixtures/airgap-lab/fixtures/blueprints"
+    rm -rf "${work}/lab-fixtures"; mkdir -p "${work}/lab-fixtures"
+    git -C "${repo_dir}" archive "$(resolve_ref)" airgap-lab/fixtures/blueprints | tar -x -C "${work}/lab-fixtures"
+  fi
+  # shellcheck disable=SC1091
+  source "${suite_dir}/lib/fixture-values.sh"
+  fixture_values "${fixtures}" "${work}/fixture-values"
+  export EXTRA_APPS_VALUES_DIR="${work}/fixture-values"
+}
+
+cmd_offline() {
+  need helm yq curl sha256sum tar
+  local manifest build="${work}/build-offline-${profile}" private
+  load_profile
+  manifest="$(lab_manifest)"
+  mkdir -p "${work}/cache"
+  prepare_fixture_values
+  private="$(mktemp -d)"
+  log "profile ${profile}: components ${PROFILE_COMPONENTS}"
+  local status=0
+  (
+    export BUILD_DIR="${build}" CACHE_DIR="${work}/cache"
+    source_logins "${toolkit_dir}" "${private}"
+    "${toolkit_dir}/aif-airgap" --config "${toolkit_dir}/lab/airgap.lab.conf" -c "${PROFILE_COMPONENTS}" render
+    "${toolkit_dir}/lab/compare-with-lab.sh" "${manifest}" "${profile}" ${PROFILE_COMPONENTS//,/ }
+  ) || status=$?
+  rm -rf "${private}"
+  ((status == 0)) || die "aif-airgap does not cover the lab's artifact list for profile ${profile} (see above); fix this before spending AWS time"
+  ok "aif-airgap mirrors everything the lab needs for profile ${profile}"
+}
+
+cmd_selftest() { exec "${suite_dir}/tests/run.sh" "$@"; }
+
+# ---------------------------------------------------------------------------------------------
+lab_env() {
+  export AIF_AIRGAP_PROFILE="${profile}" AIF_AIRGAP_BASE_VARS="${base_vars}" \
+         AIF_AIRGAP_TOFU_WORKSPACE="${workspace}" AIF_AIRGAP_RESOURCE_SUFFIX="${suffix}" \
+         HAULER_TOOLKIT_DIR="${toolkit_dir}" HAULER_LAB_WORK="${work}"
+}
+
+preflight() {
+  need ansible-galaxy ansible-playbook docker git helm jq skopeo tofu yq curl
+  [[ -f "${base_vars}" ]] || die "AWS configuration not found: ${base_vars} (copy extra_vars.yml.aws.example, see the repository README)"
+  [[ -z "${AIF_SOURCE_DIR:-}" ]] || die "AIF_SOURCE_DIR is not supported: the aif-airgap payload mirrors published releases only"
+  local nodes="${worktree}/airgap-lab/nodes.yml" gpu
+  if [[ -f "${nodes}" ]]; then
+    gpu="$(yq -r '[.cluster.num_worker_nodes_gpu // 0, .suse_ai_cluster.num_worker_nodes_gpu // 0] | add' "${nodes}")"
+    [[ "${gpu}" == 0 ]] || die "GPU workers are not supported by the aif-airgap payload yet (nodes.yml requests ${gpu})"
+  fi
+  load_profile
+  if [[ "${profile}" != core ]]; then
+    warn "profile ${profile}: Application Collection and SUSE Registry credentials are required (APPCO_USERNAME/PASSWORD, SUSE_REGISTRY_*, or extra_vars.yml)"
+  fi
+}
+
+in_lab() { # in_lab <script> [args]
+  local script="$1"; shift
+  [[ -x "${worktree}/${script}" ]] || die "worktree not prepared; run: hauler-lab prepare"
+  lab_env
+  cd "${worktree}"
+  "./${script}" "$@"
+}
+
+cmd_run() {
+  local skip_offline=false
+  [[ "${1:-}" == --skip-offline ]] && { skip_offline=true; shift; }
+  cmd_prepare
+  preflight
+  case "${1:-}" in
+    --status|--reset-progress) ;;                     # no new AWS work
+    *) ${skip_offline} || { [[ "${1:-}" == --prepare-only ]] || cmd_offline; } ;;
+  esac
+  log "starting the lab: profile ${profile}, workspace ${workspace}, worktree ${worktree}"
+  in_lab setup_airgap_lab.sh "$@"
+}
+
+cmd_destroy() { in_lab destroy_airgap_lab.sh "$@"; }
+
+cmd_clean() {
+  [[ -e "${worktree}/.git" ]] || { log "no worktree at ${worktree}"; return 0; }
+  local state tracked=0
+  for state in "${worktree}"/roles/vm/terraform/terraform.tfstate.d/*/terraform.tfstate; do
+    [[ -f "${state}" ]] || continue
+    tracked=$((tracked + $(jq '[.resources[]?] | length' "${state}")))
+  done
+  ((tracked == 0)) || die "OpenTofu state in ${worktree} still tracks ${tracked} resource(s). Run 'hauler-lab destroy' first: removing the worktree would lose the state and orphan the AWS resources."
+  git -C "${repo_dir}" worktree remove --force "${worktree}"
+  ok "removed ${worktree}"
+}
+
+# ---------------------------------------------------------------------------------------------
+args=()
+while (($#)); do
+  case "$1" in
+    --profile) profile="$2"; shift 2 ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+set -- "${args[@]:-}"
+cmd="${1:-}"; shift || true
+case "${cmd}" in
+  offline)   cmd_offline ;;
+  selftest)  cmd_selftest "$@" ;;
+  prepare)   cmd_prepare ;;
+  worktree)  printf '%s\n' "${worktree}" ;;
+  run)       cmd_run "$@" ;;
+  destroy)   cmd_destroy "$@" ;;
+  clean)     cmd_clean ;;
+  ""|-h|--help|help) usage ;;
+  *) usage >&2; die "unknown command: ${cmd}" ;;
+esac

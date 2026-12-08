@@ -1,0 +1,37 @@
+# Snapshot of the Rancher runtime images the lab mirrors for profile 'core' (2.14.3 and 2.15.3),
+# from suse-ai-stack airgap-lab/artifacts.yml @ ad8e6e1 (suseai-882-air-gap-spike).
+# Regenerate: lab/lab-images.sh <artifacts.yml> core 'docker.io/rancher/'
+docker.io/rancher/cluster-api-controller:v1.12.7
+docker.io/rancher/cluster-api-controller:v1.13.3
+docker.io/rancher/fleet-agent:v0.15.4
+docker.io/rancher/fleet-agent:v0.16.3
+docker.io/rancher/fleet:v0.15.4
+docker.io/rancher/fleet:v0.16.3
+docker.io/rancher/kuberlr-kubectl:v6.0.0
+docker.io/rancher/kuberlr-kubectl:v7.0.3
+docker.io/rancher/kuberlr-kubectl:v7.1.0
+docker.io/rancher/kuberlr-kubectl:v7.1.1
+docker.io/rancher/kuberlr-kubectl:v8.1.1
+docker.io/rancher/kuberlr-kubectl:v8.1.2
+docker.io/rancher/mirrored-bci-micro:15.6.24.2
+docker.io/rancher/mirrored-bci-micro:16.0-15.11
+docker.io/rancher/rancher-agent:v2.14.3
+docker.io/rancher/rancher-agent:v2.15.3
+docker.io/rancher/rancher:v2.14.3
+docker.io/rancher/rancher:v2.15.3
+docker.io/rancher/rancher-webhook:v0.10.7
+docker.io/rancher/rancher-webhook:v0.11.4
+docker.io/rancher/remotedialer-proxy:v0.7.4
+docker.io/rancher/remotedialer-proxy:v0.8.3
+docker.io/rancher/scc-operator:v0.4.3
+docker.io/rancher/scc-operator:v0.5.3
+docker.io/rancher/shell:v0.7.1
+docker.io/rancher/shell:v0.8.3
+docker.io/rancher/system-agent:v0.14.0-suc
+docker.io/rancher/system-agent:v0.15.3-suc
+docker.io/rancher/system-upgrade-controller:v0.19.1
+docker.io/rancher/system-upgrade-controller:v0.20.1
+docker.io/rancher/turtles:v0.26.3
+docker.io/rancher/turtles:v0.27.4
+docker.io/rancher/ui-plugin-catalog:4.28.0
+docker.io/rancher/ui-plugin-catalog:4.53.0

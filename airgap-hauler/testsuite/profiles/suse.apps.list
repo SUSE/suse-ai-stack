@@ -1,0 +1,4 @@
+# Charts of the lab's "suse" profile (airgap-lab/artifacts.yml: suse-qdrant, appco-ollama).
+# <chartRepo alias> <chart> <version>; aliases and Harbor projects: lab/repositories.lab.conf
+suse-ai-registry        qdrant  1.19.0
+application-collection  ollama  1.55.0

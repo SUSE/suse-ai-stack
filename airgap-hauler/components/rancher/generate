@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "${AIRGAP_ROOT}/lib/generator.sh"
+
+release_chart_component rancher
+version="$(release_chart rancher '.version')"
+# Intermediate/target versions for upgrade hops (chart only; their images come from
+# RANCHER_IMAGES_TXT, which should then list every version).
+for v in $(split_list "${RANCHER_EXTRA_VERSIONS:-}"); do
+  add_chart_only "$(release_chart rancher '.repository')" rancher "${v}"
+done
+add_images_from "${RANCHER_IMAGES_TXT:-https://prime.ribs.rancher.io/rancher/v${version}/rancher-images.txt}" \
+  "${RANCHER_IMAGE_REGISTRY}"

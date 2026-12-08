@@ -1,0 +1,577 @@
+#!/usr/bin/env bash
+# aif-airgap - install SUSE AI Factory (AIF) in air-gapped environments with Hauler.
+#
+# Connected side:   login -> build      (produces dist/aif-airgap-<version>.tar)
+# Air-gapped side:  load  -> serve|publish -> configure -> out/install.sh
+#
+# Run `aif-airgap help` for details.
+set -euo pipefail
+
+AIRGAP_ROOT="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+export AIRGAP_ROOT
+# shellcheck source=lib/common.sh
+source "${AIRGAP_ROOT}/lib/common.sh"
+# shellcheck source=lib/sources.sh
+source "${AIRGAP_ROOT}/lib/sources.sh"
+# shellcheck source=lib/component.sh
+source "${AIRGAP_ROOT}/lib/component.sh"
+# shellcheck source=lib/registry.sh
+source "${AIRGAP_ROOT}/lib/registry.sh"
+
+# Bundled tools (inside a transferred bundle) take precedence.
+[[ -d "${AIRGAP_ROOT}/bin" ]] && export PATH="${AIRGAP_ROOT}/bin:${PATH}"
+
+usage() {
+  cat <<'EOF'
+Usage: aif-airgap [global options] <command> [command options]
+
+Connected side (internet access)
+  components                 List available components
+  login <registry>           Log in to a source registry (hauler + helm)
+                               -u <user>  --password-stdin
+  render                     Generate Hauler manifests into build/ (no image download)
+  build [--clean] [--no-archive]
+                             render + hauler sync + save + create transfer bundle in dist/
+                               --clean: start from an empty store
+                               --no-archive: keep the bundle directory, skip the .tar
+
+Air-gapped side (inside the extracted bundle)
+  load [haul ...]            Load the haul into the local Hauler store
+  certs <host|ip> [...]      Create a CA + TLS cert for `serve` in out/tls/
+  serve                      Serve the store as an OCI registry (foreground)
+                               --port 5000  --tls-cert f --tls-key f
+  publish <registry[/path]>  Copy everything into an existing registry (Harbor, ...)
+                               --ca-file f  --insecure  --plain-http
+                               --registry-user u --registry-password-file f
+                               --create-projects   create Harbor projects first
+  configure <registry[/path]>
+                             Write out/: registries.yaml, values, install.sh
+                               --ca-file f  --plain-http  --rancher-hostname h
+                               --registry-user u --registry-password-file f
+  extract <component> <dir>  Extract a component's files (e.g. rke2) from the store
+  info                       Show store contents
+
+Global options
+  -c, --components <list>    Comma-separated components, or "all"
+                             (default: those marked DEFAULT=true)
+      --aif-version <v>      AIF version (default: 2.4.0)
+      --platform <os/arch>   Image platform (default: linux/amd64)
+      --config <file>        Config file (default: ./airgap.conf if present)
+  -h, --help
+
+Typical flow
+  ./aif-airgap login dp.apps.rancher.io -u <user> --password-stdin < token
+  ./aif-airgap -c aif,aif-blueprints build
+  # transfer dist/aif-airgap-*.tar, then on the air-gapped host:
+  tar xf aif-airgap-*.tar && cd aif-airgap-*/
+  ./aif-airgap load
+  ./aif-airgap publish harbor.example.internal/aif --ca-file ca.crt
+  ./aif-airgap configure harbor.example.internal/aif --ca-file ca.crt
+  ./out/install.sh
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Component selection
+# ---------------------------------------------------------------------------
+all_components() {
+  local d
+  for d in "${AIRGAP_ROOT}"/components/*/; do
+    [[ -f "${d}component.env" ]] && basename "${d}"
+  done
+}
+
+selected_components() {
+  local c list=()
+  if [[ -z "${COMPONENTS}" ]]; then
+    for c in $(all_components); do
+      [[ "$(component_meta "${AIRGAP_ROOT}/components/${c}" DEFAULT)" == "true" ]] && list+=("${c}")
+    done
+  elif [[ "${COMPONENTS}" == "all" ]]; then
+    mapfile -t list < <(all_components)
+  else
+    mapfile -t list < <(split_list "${COMPONENTS}")
+  fi
+  # Sort by ORDER so install steps run in dependency order.
+  for c in "${list[@]}"; do
+    [[ -f "${AIRGAP_ROOT}/components/${c}/component.env" ]] || die "unknown component: ${c}"
+    printf '%03d %s\n' "$(component_meta "${AIRGAP_ROOT}/components/${c}" ORDER || echo 100)" "${c}"
+  done | sort -n | awk '{print $2}'
+}
+
+cmd_components() {
+  local c dir sel
+  sel=" $(selected_components | tr '\n' ' ') "
+  printf '%-24s %-8s %-6s %s\n' COMPONENT DEFAULT ORDER DESCRIPTION
+  for c in $(all_components); do
+    dir="${AIRGAP_ROOT}/components/${c}"
+    printf '%-24s %-8s %-6s %s%s\n' "${c}" "$(component_meta "${dir}" DEFAULT || true)" \
+      "$(component_meta "${dir}" ORDER || true)" "$(component_meta "${dir}" DESCRIPTION || true)" \
+      "$([[ "${sel}" == *" ${c} "* ]] && echo '  [selected]')"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Connected side
+# ---------------------------------------------------------------------------
+cmd_login() {
+  local registry="" user="" pass="" stdin=false
+  while (($#)); do
+    case "$1" in
+      -u|--username) user="$2"; shift 2 ;;
+      -p|--password) pass="$2"; shift 2 ;;
+      --password-stdin) stdin=true; shift ;;
+      -*) die "login: unknown option $1" ;;
+      *) registry="$1"; shift ;;
+    esac
+  done
+  [[ -n "${registry}" ]] || die "usage: aif-airgap login <registry> -u <user> --password-stdin"
+  [[ -n "${user}" ]] || read -r -p "Username for ${registry}: " user
+  if ${stdin}; then
+    IFS= read -r pass
+  elif [[ -z "${pass}" ]]; then
+    read -r -s -p "Password for ${registry}: " pass; echo >&2
+  fi
+  need helm
+  # Hauler pulls images, helm pulls charts for image discovery.
+  printf '%s' "${pass}" | hauler login "${registry}" -u "${user}" --password-stdin >/dev/null
+  printf '%s' "${pass}" | helm registry login "${registry}" -u "${user}" --password-stdin >/dev/null
+  ok "logged in to ${registry}"
+}
+
+cmd_render() {
+  need helm curl tar sha256sum
+  need_yq
+  local comps c
+  mapfile -t comps < <(selected_components)
+  ((${#comps[@]})) || die "no components selected"
+  log "AIF ${AIF_VERSION}, platform ${PLATFORM}, components: ${comps[*]}"
+
+  local logins=()
+  for c in "${comps[@]}"; do
+    # shellcheck disable=SC2207
+    logins+=($(component_meta "${AIRGAP_ROOT}/components/${c}" REGISTRY_LOGINS || true))
+  done
+  if ((${#logins[@]})); then
+    log "these components need credentials for: $(printf '%s\n' "${logins[@]}" | sort -u | tr '\n' ' ')(use './aif-airgap login')"
+  fi
+
+  mkdir -p "${BUILD_DIR}/components" "${CACHE_DIR}"
+  # Stale components from a previous run must not leak into the bundle.
+  find "${BUILD_DIR}/components" -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +
+  for c in "${comps[@]}"; do
+    build_component "${c}"
+  done
+  dedupe_images_across_components "${comps[@]}"
+  printf '%s\n' "${comps[@]}" > "${BUILD_DIR}/components.txt"
+  {
+    printf 'AIF_VERSION=%q\nPLATFORM=%q\nHAULER_VERSION=%q\nHAUL_NAME=%q\nMIRROR_LAYOUT=%q\nIMAGE_PREFIX=%q\nBUILD_DATE=%q\n' \
+      "${AIF_VERSION}" "${PLATFORM}" "${HAULER_VERSION}" "${HAUL_NAME}" "${MIRROR_LAYOUT}" "${IMAGE_PREFIX}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } > "${BUILD_DIR}/build-info.env"
+  write_upstream_registries
+  ok "manifests written to ${BUILD_DIR#"${AIRGAP_ROOT}/"}/components/*/hauler/ (review images.lst before building)"
+}
+
+# Upstream registry hosts referenced by all images; drives registries.yaml.
+write_upstream_registries() {
+  local f="${BUILD_DIR}/upstream-registries.txt"
+  cat "${BUILD_DIR}"/components/*/images.lst 2>/dev/null | sed '/^$/d' | while IFS= read -r ref; do
+    if _has_registry "${ref}"; then printf '%s\n' "${ref%%/*}"; else echo docker.io; fi
+  done | sed 's/^index\.docker\.io$/docker.io/' | sort -u > "${f}"
+
+  # Hauler drops the registry host on copy: the same repo:tag from two hosts
+  # ends up in one place. Harmless when it is the same image (e.g. Rancher
+  # Prime's registry.rancher.com/rancher/* mirrors docker.io/rancher/*).
+  local dups=""
+  # With IMAGE_PREFIX + host-prefixed the source host is part of the path: no collisions.
+  if [[ "${MIRROR_LAYOUT}" != host-prefixed ]]; then
+  dups="$(cat "${BUILD_DIR}"/components/*/images.lst 2>/dev/null | sed '/^$/d' | while IFS= read -r ref; do
+      local path="${ref}"
+      if _has_registry "${ref}"; then path="${ref#*/}"; fi
+      printf '%s %s\n' "${path}" "${ref%%/*}"
+    done | sort -u | awk '{n[$1]++; h[$1]=h[$1]" "$2} END {for (r in n) if (n[r]>1) print r" <-"h[r]}' | sort)"
+  fi
+  if [[ -n "${dups}" ]]; then
+    warn "$(wc -l <<<"${dups}") image(s) exist under the same path on several registries; only one copy is kept in the mirror."
+    warn "fine if they are identical images (list: ${BUILD_DIR#"${AIRGAP_ROOT}/"}/mirror-collisions.txt)"
+  fi
+  printf '%s\n' "${dups}" | sed '/^$/d' > "${BUILD_DIR}/mirror-collisions.txt"
+}
+
+cmd_build() {
+  local clean=false
+  NO_ARCHIVE=false
+  while (($#)); do
+    case "$1" in
+      --clean) clean=true; shift ;;
+      --no-archive) NO_ARCHIVE=true; shift ;;
+      *) die "build: unknown option $1" ;;
+    esac
+  done
+  cmd_render
+  local h; h="$(hauler_bin)"
+  if ${clean}; then
+    log "removing existing store ${STORE_DIR}"
+    rm -rf "${STORE_DIR:?}"
+  fi
+  local comps c m args=()
+  mapfile -t comps < "${BUILD_DIR}/components.txt"
+
+  [[ "${EXCLUDE_EXTRAS}" == "true" ]] && args+=(--exclude-extras)
+  for c in "${comps[@]}"; do
+    for m in "${BUILD_DIR}/components/${c}"/hauler/*.yaml; do
+      [[ -e "${m}" ]] || continue
+      log "hauler store sync ${m#"${AIRGAP_ROOT}/"}"
+      "${h}" store sync -s "${STORE_DIR}" -f "${m}" --platform "${PLATFORM}" "${args[@]}"
+    done
+  done
+  check_store
+  make_bundle
+}
+
+# The store is reused between builds (resumable downloads). Make sure it does
+# not carry artifacts from components that are no longer selected.
+check_store() {
+  local expected actual stale
+  expected="$(
+    local img
+    # `hauler store info` shows a rewritten image as <source host>/<rewritten path>.
+    while IFS= read -r img; do
+      if [[ -n "${IMAGE_PREFIX}" ]]; then printf '%s/%s\n' "${img%%/*}" "$(image_store_ref "${img}")"; else printf '%s\n' "${img}"; fi
+    done < <(cat "${BUILD_DIR}"/components/*/images.lst 2>/dev/null)
+    yq -r '.spec.charts[]? | .rewrite + ":" + .version' "${BUILD_DIR}"/components/*/hauler/charts.yaml 2>/dev/null
+    yq -r '.spec.files[]? | "hauler/" + (.name // (.path | split("/") | .[-1])) + ":latest"' \
+      "${BUILD_DIR}"/components/*/hauler/files.yaml 2>/dev/null
+  )"
+  actual="$("$(hauler_bin)" store info -s "${STORE_DIR}" -o json 2>/dev/null \
+    | yq -p json -o yaml -r '.artifacts[] | select(.type == "image" or .type == "chart" or .type == "file") | .reference' \
+    | sed 's#^index\.docker\.io/#docker.io/#' | sort -u)"
+  stale="$(comm -13 <(sed 's#^index\.docker\.io/#docker.io/#' <<<"${expected}" | sort -u) - <<<"${actual}")"
+  if [[ -n "${stale}" ]]; then
+    warn "the store contains $(wc -l <<<"${stale}") artifact(s) not part of the selected components:"
+    sed 's/^/       /' <<<"${stale}" | head -n 20 >&2
+    die "run 'aif-airgap build --clean' to rebuild the store from scratch"
+  fi
+}
+
+make_bundle() {
+  local h; h="$(hauler_bin)"
+  local name="aif-airgap-${AIF_VERSION}"
+  local bundle="${DIST_DIR}/${name}"
+  rm -rf "${bundle}"
+  mkdir -p "${bundle}/haul" "${bundle}/bin"
+
+  log "saving haul (this can take a while)"
+  local save_args=(--filename "${bundle}/haul/${HAUL_NAME}.tar.zst" --platform "${PLATFORM}")
+  [[ -n "${CHUNK_SIZE}" ]] && save_args+=(--chunk-size "${CHUNK_SIZE}")
+  "${h}" store save -s "${STORE_DIR}" "${save_args[@]}"
+
+  log "adding tools for ${TARGET_OS}/${TARGET_ARCH}"
+  cp "$(fetch_hauler "${TARGET_OS}" "${TARGET_ARCH}" "${CACHE_DIR}/hauler-${HAULER_VERSION}-${TARGET_ARCH}")/hauler" "${bundle}/bin/"
+  cp "$(fetch_helm "${TARGET_OS}" "${TARGET_ARCH}" "${CACHE_DIR}/helm-${HELM_VERSION}-${TARGET_ARCH}")/helm" "${bundle}/bin/"
+
+  log "adding toolkit and rendered manifests"
+  cp -r "${AIRGAP_ROOT}/aif-airgap" "${AIRGAP_ROOT}/lib" "${AIRGAP_ROOT}/components" \
+        "${AIRGAP_ROOT}/repositories.conf" "${AIRGAP_ROOT}/README.md" "${AIRGAP_ROOT}/docs" "${bundle}/"
+  [[ -f "${AIRGAP_ROOT}/airgap.conf" ]] && cp "${AIRGAP_ROOT}/airgap.conf" "${bundle}/airgap.conf"
+  mkdir -p "${bundle}/build"
+  cp -r "${BUILD_DIR}/components" "${BUILD_DIR}/components.txt" "${BUILD_DIR}/build-info.env" \
+        "${BUILD_DIR}/upstream-registries.txt" "${bundle}/build/"
+  find "${bundle}/build" -name .state -type d -exec rm -rf {} +
+
+  (cd "${bundle}" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+  if [[ "${NO_ARCHIVE:-false}" == true ]]; then
+    ok "bundle directory: ${bundle} (no archive requested)"
+    return 0
+  fi
+  log "creating ${name}.tar"
+  tar -C "${DIST_DIR}" -cf "${DIST_DIR}/${name}.tar" "${name}"
+  (cd "${DIST_DIR}" && sha256sum "${name}.tar" > "${name}.tar.sha256")
+  ok "bundle: ${DIST_DIR#"${AIRGAP_ROOT}/"}/${name}.tar ($(du -h "${DIST_DIR}/${name}.tar" | cut -f1))"
+  ok "checksum: ${DIST_DIR#"${AIRGAP_ROOT}/"}/${name}.tar.sha256"
+}
+
+# ---------------------------------------------------------------------------
+# Air-gapped side
+# ---------------------------------------------------------------------------
+cmd_load() {
+  local files=("$@")
+  if [[ -f "${AIRGAP_ROOT}/SHA256SUMS" ]]; then
+    log "verifying bundle checksums"
+    (cd "${AIRGAP_ROOT}" && sha256sum -c --quiet SHA256SUMS) || die "bundle checksum verification failed"
+  fi
+  if ((${#files[@]} == 0)); then
+    # Chunked hauls are loaded via their first chunk.
+    mapfile -t files < <(ls "${AIRGAP_ROOT}"/haul/*.tar.zst "${AIRGAP_ROOT}"/haul/*.tar.zst_0 2>/dev/null || true)
+  fi
+  ((${#files[@]})) || die "no haul found in haul/; pass the file(s) explicitly"
+  local f
+  for f in "${files[@]}"; do
+    log "loading ${f}"
+    hauler store load -s "${STORE_DIR}" --filename "${f}"
+  done
+  ok "store ready at ${STORE_DIR}"
+}
+
+cmd_certs() {
+  (($#)) || die "usage: aif-airgap certs <hostname|ip> [more names...]"
+  need openssl
+  local dir="${OUT_DIR}/tls" san="" n
+  mkdir -p "${dir}"
+  for n in "$@"; do
+    if [[ "${n}" =~ ^[0-9.]+$ || "${n}" == *:* ]]; then san+="IP:${n},"; else san+="DNS:${n},"; fi
+  done
+  san="${san%,}"
+  if [[ ! -f "${dir}/ca.key" ]]; then
+    openssl req -x509 -newkey rsa:4096 -sha256 -days 3650 -nodes -subj "/CN=aif-airgap CA" \
+      -keyout "${dir}/ca.key" -out "${dir}/ca.crt" 2>/dev/null
+  fi
+  openssl req -newkey rsa:2048 -nodes -subj "/CN=$1" -keyout "${dir}/server.key" -out "${dir}/server.csr" 2>/dev/null
+  openssl x509 -req -in "${dir}/server.csr" -CA "${dir}/ca.crt" -CAkey "${dir}/ca.key" -CAcreateserial \
+    -days 825 -sha256 -out "${dir}/server.crt" \
+    -extfile <(printf 'subjectAltName=%s\nextendedKeyUsage=serverAuth\n' "${san}") 2>/dev/null
+  rm -f "${dir}/server.csr"
+  chmod 600 "${dir}"/*.key
+  ok "CA:     ${dir}/ca.crt   (distribute to nodes; pass as --ca-file)"
+  ok "server: ${dir}/server.crt ${dir}/server.key  (SAN: ${san})"
+}
+
+cmd_serve() {
+  local port=5000 cert="" key=""
+  while (($#)); do
+    case "$1" in
+      --port) port="$2"; shift 2 ;;
+      --tls-cert) cert="$2"; shift 2 ;;
+      --tls-key) key="$2"; shift 2 ;;
+      *) die "serve: unknown option $1" ;;
+    esac
+  done
+  if [[ -z "${cert}" && -f "${OUT_DIR}/tls/server.crt" ]]; then
+    cert="${OUT_DIR}/tls/server.crt"; key="${OUT_DIR}/tls/server.key"
+  fi
+  local args=(store serve registry -s "${STORE_DIR}" --port "${port}" --directory "${AIRGAP_ROOT}/registry")
+  if [[ -n "${cert}" ]]; then
+    args+=(--tls-cert "${cert}" --tls-key "${key}")
+  else
+    warn "serving plain HTTP: AIF's in-cluster chart pulls need HTTPS. Run './aif-airgap certs <host>' first for a usable setup."
+  fi
+  log "serving registry on port ${port} (Ctrl-C to stop)"
+  exec "$(hauler_bin)" "${args[@]}"
+}
+
+cmd_publish() {
+  local target="" args=() user="" passfile="" create=false ca="" scheme=https
+  while (($#)); do
+    case "$1" in
+      --ca-file) ca="$(readlink -f "$2")"; args+=(--ca-file "${ca}"); shift 2 ;;
+      --insecure) args+=(--insecure); shift ;;
+      --plain-http) args+=(--plain-http); scheme=http; shift ;;
+      --registry-user) user="$2"; shift 2 ;;
+      --registry-password-file) passfile="$2"; shift 2 ;;
+      --create-projects) create=true; shift ;;
+      -*) die "publish: unknown option $1" ;;
+      *) target="$1"; shift ;;
+    esac
+  done
+  [[ -n "${target}" ]] || die "usage: aif-airgap publish <registry[/path]> [--ca-file f] [--registry-user u --registry-password-file f] [--create-projects]"
+  local host="${target%%/*}" prefix="" pass=""
+  [[ "${target}" == */* ]] && prefix="${target#*/}"
+  if [[ -n "${user}" ]]; then
+    [[ -n "${passfile}" ]] || die "publish: --registry-user needs --registry-password-file"
+    pass="$(read_secret_file "${passfile}")"
+    # Keep the credentials out of the user's own ~/.docker.
+    export DOCKER_CONFIG="${AIRGAP_ROOT}/.docker"
+    mkdir -p "${DOCKER_CONFIG}"; chmod 700 "${DOCKER_CONFIG}"
+    printf '%s' "${pass}" | hauler login "${host}" -u "${user}" --password-stdin >/dev/null
+  fi
+  if ${create}; then
+    [[ -n "${user}" ]] || die "publish: --create-projects needs --registry-user and --registry-password-file"
+    mapfile -t projects < <(store_projects "${prefix}")
+    create_harbor_projects "${host}" "${user}" "${pass}" "${ca}" "${scheme}" "${projects[@]}"
+  fi
+  log "copying store to ${target}"
+  hauler store copy -s "${STORE_DIR}" "${args[@]}" "registry://${target}"
+  ok "published to ${target}"
+}
+
+cmd_configure() {
+  local registry="" ca_file="" plain=false reg_user="" reg_pass=""
+  while (($#)); do
+    case "$1" in
+      --ca-file) ca_file="$(readlink -f "$2")"; shift 2 ;;
+      --plain-http) plain=true; shift ;;
+      --rancher-hostname) export AIRGAP_RANCHER_HOSTNAME="$2"; shift 2 ;;
+      --registry-user) reg_user="$2"; shift 2 ;;
+      --registry-password-file) reg_pass="$(read_secret_file "$2")"; shift 2 ;;
+      -*) die "configure: unknown option $1" ;;
+      *) registry="${1%/}"; shift ;;
+    esac
+  done
+  [[ -n "${registry}" ]] || die "usage: aif-airgap configure <registry[:port][/path]> [--ca-file f]"
+  [[ -f "${BUILD_DIR}/components.txt" ]] || die "no rendered build found (${BUILD_DIR}); run inside the extracted bundle"
+  [[ -z "${ca_file}" || -f "${ca_file}" ]] || die "CA file not found: ${ca_file}"
+  [[ -z "${reg_user}" || -n "${reg_pass}" ]] || die "configure: --registry-user needs --registry-password-file"
+  [[ -z "${reg_pass}" || -n "${reg_user}" ]] || die "configure: --registry-password-file needs --registry-user"
+  ${plain} && warn "plain HTTP: AIF Blueprint/extension chart pulls require HTTPS and will fail"
+
+  export AIRGAP_REGISTRY="${registry}"
+  export AIRGAP_REGISTRY_HOST="${registry%%/*}"   # host[:port], for manager.allowedRegistryHosts
+  local host="${registry%%/*}" prefix=""
+  [[ "${registry}" == */* ]] && prefix="${registry#*/}"
+  local scheme=https; ${plain} && scheme=http
+  # Path (below the host) under which images live: registry path prefix + IMAGE_PREFIX.
+  local image_path="${prefix}"
+  if [[ -n "${IMAGE_PREFIX}" ]]; then image_path="${image_path:+${image_path}/}${IMAGE_PREFIX}"; fi
+  export AIRGAP_IMAGE_REGISTRY="${host}${image_path:+/${image_path}}"
+  export AIRGAP_MIRROR_LAYOUT="${MIRROR_LAYOUT}"
+
+  rm -rf "${OUT_DIR:?}/values"
+  mkdir -p "${OUT_DIR}/values"
+
+  # airgap.env - runtime settings for install.sh
+  {
+    echo "# Generated by aif-airgap configure on $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    local v
+    for v in $(compgen -v AIRGAP_ | grep -v '^AIRGAP_ROOT$'); do printf '%s=%q\n' "${v}" "${!v}"; done
+    printf 'AIRGAP_CA_FILE=%q\nAIRGAP_PLAIN_HTTP=%q\n' "${ca_file}" "${plain}"
+  } > "${OUT_DIR}/airgap.env"
+  rm -f "${OUT_DIR}/registry-auth.env"
+  if [[ -n "${reg_user}" ]]; then
+    ( umask 077; printf 'AIRGAP_REGISTRY_USER=%q\nAIRGAP_REGISTRY_PASSWORD=%q\n' "${reg_user}" "${reg_pass}" > "${OUT_DIR}/registry-auth.env" )
+  fi
+
+  # registries.yaml for RKE2/K3s: transparent redirection of every upstream
+  # registry used by the mirrored images (AIF does not rewrite workload images).
+  # The rewrite mirrors image_store_ref: <registry path>/<IMAGE_PREFIX>[/<source host>]/<repo>.
+  (
+    umask 077
+    {
+      echo "# /etc/rancher/rke2/registries.yaml (or /etc/rancher/k3s/registries.yaml) on EVERY node."
+      echo "# Generated by aif-airgap for ${registry} (layout: ${MIRROR_LAYOUT}${IMAGE_PREFIX:+, image prefix: ${IMAGE_PREFIX}})."
+      echo "mirrors:"
+      local up rewrite
+      while IFS= read -r up; do
+        [[ -n "${up}" ]] || continue
+        printf '  "%s":\n    endpoint:\n      - "%s://%s"\n' "${up}" "${scheme}" "${host}"
+        rewrite="${image_path}"
+        [[ "${MIRROR_LAYOUT}" == host-prefixed ]] && rewrite="${rewrite:+${rewrite}/}${up}"
+        [[ -z "${rewrite}" ]] || printf '    rewrite:\n      "^(.*)$": "%s/$1"\n' "${rewrite}"
+      done < "${BUILD_DIR}/upstream-registries.txt"
+      if [[ -n "${ca_file}" || -n "${reg_user}" ]]; then
+        printf 'configs:\n  "%s":\n' "${host}"
+        if [[ -n "${reg_user}" ]]; then
+          printf '    auth:\n      username: "%s"\n      password: "%s"\n' "${reg_user}" "${reg_pass}"
+        fi
+        if [[ -n "${ca_file}" ]]; then
+          printf '    tls:\n      ca_file: "%s"\n' "/etc/rancher/rke2/airgap-ca.crt"
+          echo "#   copy ${ca_file} to /etc/rancher/rke2/airgap-ca.crt on every node"
+        fi
+      fi
+      if [[ -z "${reg_user}" ]]; then
+        echo "# Registry auth, if required (or pass --registry-user/--registry-password-file):"
+        echo "#   configs:"
+        printf '#     "%s":\n#       auth: {username: <user>, password: <password>}\n' "${host}"
+      fi
+    } > "${OUT_DIR}/registries.yaml"
+  )
+  # Fail closed: without this containerd falls back to the upstream registry when
+  # the mirror lacks an image, which hides gaps in the bundle.
+  printf '# Copy to /etc/rancher/rke2/config.yaml.d/ (or merge into config.yaml) on every node.\ndisable-default-registry-endpoint: true\n' \
+    > "${OUT_DIR}/rke2-airgap-config.yaml"
+
+  # Values + install script, in component ORDER.
+  local comps c f vf
+  mapfile -t comps < "${BUILD_DIR}/components.txt"
+  {
+    cat "${AIRGAP_ROOT}/lib/install-header.sh"
+    for c in "${comps[@]}"; do
+      for vf in "${BUILD_DIR}/components/${c}"/values/*.yaml; do
+        [[ -e "${vf}" ]] || continue
+        render_airgap_template "${vf}" > "${OUT_DIR}/values/$(basename "${vf}")"
+      done
+      f="${BUILD_DIR}/components/${c}/install.sh"
+      if [[ -s "${f}" ]]; then
+        printf '\n# --- %s ---\nstep %q\n' "${c}" "${c}"
+        cat "${f}"
+      fi
+    done
+    printf '\nlog "done"\n'
+  } > "${OUT_DIR}/install.sh"
+  chmod +x "${OUT_DIR}/install.sh"
+
+  ok "${OUT_DIR#"${AIRGAP_ROOT}/"}/registries.yaml  -> copy to /etc/rancher/rke2/ on every node, restart rke2"
+  ok "${OUT_DIR#"${AIRGAP_ROOT}/"}/rke2-airgap-config.yaml -> disables the upstream fallback (fail closed)"
+  ok "${OUT_DIR#"${AIRGAP_ROOT}/"}/values/          -> helm values with mirror settings"
+  ok "${OUT_DIR#"${AIRGAP_ROOT}/"}/install.sh       -> review, then run with KUBECONFIG set"
+  local n
+  for n in "${BUILD_DIR}"/components/*/NOTES.md; do
+    [[ -e "${n}" ]] && log "see notes: ${n#"${AIRGAP_ROOT}/"}"
+  done
+  return 0
+}
+
+cmd_extract() {
+  local comp="${1:-}" dest="${2:-}"
+  [[ -n "${comp}" && -n "${dest}" ]] || die "usage: aif-airgap extract <component> <dir>"
+  local manifest="${BUILD_DIR}/components/${comp}/hauler/files.yaml"
+  [[ -f "${manifest}" ]] || die "component ${comp} has no files"
+  mkdir -p "${dest}"
+  local name
+  while IFS= read -r name; do
+    log "extracting ${name}"
+    hauler store extract -s "${STORE_DIR}" -o "${dest}" "hauler/${name}:latest"
+  done < <(yq -r '.spec.files[] | .name // (.path | split("/") | .[-1])' "${manifest}")
+  ok "extracted to ${dest}"
+}
+
+cmd_info() { hauler store info -s "${STORE_DIR}"; }
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+main() {
+  local config="" cmd="" opt_components="" opt_version="" opt_platform=""
+  local rest=()
+  while (($#)); do
+    case "$1" in
+      -c|--components) opt_components="$2"; shift 2 ;;
+      --aif-version)   opt_version="$2"; shift 2 ;;
+      --platform)      opt_platform="$2"; shift 2 ;;
+      --config)        config="$2"; shift 2 ;;
+      -h|--help|help)  usage; exit 0 ;;
+      *)
+        if [[ -z "${cmd}" ]]; then cmd="$1"; else rest+=("$1"); fi
+        shift ;;
+    esac
+  done
+  [[ -n "${cmd}" ]] || { usage; exit 1; }
+
+  load_config "${config}"
+  [[ -n "${opt_components}" ]] && COMPONENTS="${opt_components}"
+  [[ -n "${opt_version}" ]] && AIF_VERSION="${opt_version}"
+  [[ -n "${opt_platform}" ]] && PLATFORM="${opt_platform}"
+  # Inside a transferred bundle, the build defines the version/platform.
+  local build_info="${BUILD_DIR:-${AIRGAP_ROOT}/build}/build-info.env"
+  if [[ -f "${build_info}" && "${cmd}" != render && "${cmd}" != build ]]; then
+    # shellcheck disable=SC1090
+    source "${build_info}"
+  fi
+  load_defaults
+
+  case "${cmd}" in
+    components) cmd_components ;;
+    login)      cmd_login "${rest[@]}" ;;
+    render)     cmd_render ;;
+    build)      cmd_build "${rest[@]}" ;;
+    load)       cmd_load "${rest[@]}" ;;
+    certs)      cmd_certs "${rest[@]}" ;;
+    serve)      cmd_serve "${rest[@]}" ;;
+    publish)    cmd_publish "${rest[@]}" ;;
+    configure)  cmd_configure "${rest[@]}" ;;
+    extract)    cmd_extract "${rest[@]}" ;;
+    info)       cmd_info ;;
+    *) usage; die "unknown command: ${cmd}" ;;
+  esac
+}
+
+main "$@"

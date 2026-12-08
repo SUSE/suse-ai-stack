@@ -1,0 +1,19 @@
+# Install-time values for aif-operator in an air-gapped cluster (MIRROR_LAYOUT=flat).
+# ${AIRGAP_*} variables are resolved by `aif-airgap configure`; the others at build time.
+global:
+  # Operator, helper Jobs and the managed aif-ui chart pull from the mirror.
+  imageRegistry: "${AIRGAP_IMAGE_REGISTRY}"
+aiExtension:
+  source:
+    helm:
+      # The operator installs the Rancher UI extension from this chart.
+      chartURL: "oci://${AIRGAP_REGISTRY}/${AIF_UI_CHART_PATH}"
+manager:
+  # An empty list lets the operator pull the extension chart (and send
+  # credentials) to any host. Restrict it to the mirror.
+  allowedRegistryHosts:
+    - "${AIRGAP_REGISTRY_HOST}"
+# The SUSE partner catalog is a Fleet GitRepo on github.com. Mirror it to an
+# internal Git server and add it under blueprintCatalogs to re-enable it.
+partnerBlueprints:
+  enabled: false

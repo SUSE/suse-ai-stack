@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Pulls the models on the connected host with the same Ollama image the
+# blueprints use and stores ~/.ollama/models as one archive in the haul.
+set -euo pipefail
+source "${AIRGAP_ROOT}/lib/generator.sh"
+
+[[ -n "${OLLAMA_MODELS}" ]] || die "ollama-models: set OLLAMA_MODELS (e.g. OLLAMA_MODELS=llama3.2:3b,nomic-embed-text:latest)"
+
+rt="$(command -v docker || command -v podman || true)"
+[[ -n "${rt}" ]] || die "ollama-models: docker or podman is required to pull models"
+
+data="${CACHE_DIR}/ollama-models"
+archive="${CACHE_DIR}/ollama-models-$(printf '%s' "${OLLAMA_MODELS}" | sha256sum | cut -c1-12).tar"
+if [[ ! -s "${archive}" ]]; then
+  rm -rf "${data}"; mkdir -p "${data}"
+  log "pulling models: ${OLLAMA_MODELS}"
+  # Start a server in the container, pull, stop. Models land in /root/.ollama/models.
+  "${rt}" run --rm --user 0 -v "${data}:/root/.ollama" --entrypoint /bin/sh "${OLLAMA_PULL_IMAGE}" -c '
+    ollama serve >/dev/null 2>&1 &
+    for i in $(seq 1 60); do ollama list >/dev/null 2>&1 && break; sleep 1; done
+    for m in $(echo "$1" | tr "," " "); do ollama pull "$m" || exit 1; done' sh "${OLLAMA_MODELS}" \
+    || die "ollama-models: pulling models failed (is the image's /bin/sh available? set OLLAMA_PULL_IMAGE)"
+  tar -C "${data}" -cf "${archive}" models
+fi
+
+add_file "${archive}" "ollama-models.tar"
+add_image "${LOADER_IMAGE}"
+
+# Models list for the blueprint values snippet (see out/ollama-models-values.yaml).
+{
+  echo "# Merge into the blueprint's ollama component values (SUSE air-gap guide, chapter 4)."
+  echo "ollama:"
+  echo "  models:"
+  echo "    pull: []"
+  echo "    run:"
+  for m in $(split_list "${OLLAMA_MODELS}"); do echo "      - ${m}"; done
+  echo "persistentVolume:"
+  echo "  enabled: true"
+  echo "  existingClaim: ${OLLAMA_PVC_NAME}"
+} > "${COMPONENT_OUT}/values/ollama-models-values.yaml"
+
+install_step "ollama_models_load $(printf '%q ' "${OLLAMA_PVC_NAMESPACE}" "${OLLAMA_PVC_NAME}" "${OLLAMA_PVC_SIZE}" "${OLLAMA_PVC_STORAGE_CLASS}" "${LOADER_IMAGE}")"

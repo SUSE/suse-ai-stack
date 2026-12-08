@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Site-specific images that are not part of any chart: debugging/helper images, DNS checks,
+# storage helpers, ... The same validation as everywhere else applies (pinned tags only).
+set -euo pipefail
+source "${AIRGAP_ROOT}/lib/generator.sh"
+
+[[ -n "${EXTRA_IMAGES}${EXTRA_IMAGES_FILE}" ]] || die "extra-images: set EXTRA_IMAGES or EXTRA_IMAGES_FILE"
+for img in $(split_list "${EXTRA_IMAGES}"); do add_image "${img}"; done
+if [[ -n "${EXTRA_IMAGES_FILE}" ]]; then add_images_from "${EXTRA_IMAGES_FILE}"; fi

@@ -1,0 +1,4 @@
+# Merged over the release-manifest values for Rancher.
+hostname: "${AIRGAP_RANCHER_HOSTNAME}"
+# Use the system charts bundled in the Rancher image (no git.rancher.io access).
+useBundledSystemChart: true

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "${AIRGAP_ROOT}/lib/generator.sh"
+
+add_blueprint_charts '^nvidia'
+# shellcheck disable=SC2046
+install_registry_endpoints nvidia $(chart_aliases)

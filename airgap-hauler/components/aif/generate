@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# AIF operator + UI extension. Both charts carry a helm.sh/images annotation,
+# so discovery is exact. The AIF release manifest is mirrored as a file for
+# reference on the air-gapped side.
+set -euo pipefail
+source "${AIRGAP_ROOT}/lib/generator.sh"
+
+tgz="$(pull_chart ghcr aif-operator "${AIF_VERSION}")"
+chart_values="$(helm show values "${tgz}")"
+
+# Template inputs: where the UI chart lives in the mirror, and image tags from the chart.
+AIF_UI_CHART_PATH="$(repo_mirror_path ghcr)/aif-ui"
+KUBECTL_TAG="$(yq -r '.global.kubectl.image.tag' <<<"${chart_values}")"
+OPERATOR_TAG="$(yq -r '.manager.image.tag' <<<"${chart_values}")"
+export AIF_UI_CHART_PATH KUBECTL_TAG OPERATOR_TAG
+
+template="${COMPONENT_DIR}/values.yaml"
+[[ "${MIRROR_LAYOUT}" == host-prefixed ]] && template="${COMPONENT_DIR}/values.host-prefixed.yaml"
+values="${COMPONENT_OUT}/values/aif-operator.yaml"
+render_build_template "${template}" > "${values}"
+
+# No values file for discovery: `values` points at the mirror, and discovery must see the
+# upstream images (chart defaults + helm.sh/images). It is used for the install only.
+add_chart ghcr aif-operator "${AIF_VERSION}"
+add_chart ghcr aif-ui "${AIF_VERSION}"
+
+# The CRD-apply, cleanup and Rancher-readiness Jobs use kubectl images that are
+# set in values (crds.image, global.kubectl.image, aiExtension.cleanup.image).
+# They are in the chart's helm.sh/images annotation today; list them explicitly
+# so a chart change cannot silently drop them (SUSE air-gap guide).
+yq -r '[.crds.image, .global.kubectl.image, .aiExtension.cleanup.image][]
+  | select(. != null) | .registry + "/" + .repository + ":" + (.tag | tostring)' <<<"${chart_values}" \
+  | while read -r img; do add_image "${img}"; done
+add_file "$(release_manifest)" "aif-release-manifest-${AIF_VERSION}.yaml"
+
+install_step 'aif_prepare_namespace aif-operator'
+install_step 'aif_ca_args aif-operator aiExtension.source.helm.tls.caSecretRef'
+install_step 'aif_auth_args'
+install_chart aif-operator aif-operator ghcr aif-operator "${AIF_VERSION}" "${values}"

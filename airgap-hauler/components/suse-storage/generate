@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "${AIRGAP_ROOT}/lib/generator.sh"
+
+release_chart_component suse-storage
+# Elemental systemd extension providing open-iscsi (see release manifest).
+while read -r img; do
+  [[ -n "${img}" ]] && add_image "${img}"
+done < <(yq -r '.components.systemd.extensions[]? | select(.name == "suse-storage") | .image' "$(release_manifest)")

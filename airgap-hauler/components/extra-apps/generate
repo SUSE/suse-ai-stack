@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "${AIRGAP_ROOT}/lib/generator.sh"
+
+[[ -f "${EXTRA_APPS_FILE}" ]] || die "EXTRA_APPS_FILE not found: ${EXTRA_APPS_FILE}"
+aliases=()
+while read -r alias name version values _; do
+  [[ -z "${alias}" || "${alias}" == \#* ]] && continue
+  # Values used for image discovery: an explicit 4th column, else EXTRA_APPS_VALUES_DIR/<alias>--<chart>.yaml.
+  if [[ -z "${values:-}" && -n "${EXTRA_APPS_VALUES_DIR:-}" && -f "${EXTRA_APPS_VALUES_DIR}/${alias}--${name}.yaml" ]]; then
+    values="${EXTRA_APPS_VALUES_DIR}/${alias}--${name}.yaml"
+  fi
+  if [[ -n "${values:-}" ]]; then
+    add_chart "${alias}" "${name}" "${version}" "$(cd "$(dirname "${EXTRA_APPS_FILE}")" && realpath "${values}")"
+  else
+    add_chart "${alias}" "${name}" "${version}"
+  fi
+  aliases+=("${alias}")
+done < "${EXTRA_APPS_FILE}"
+((${#aliases[@]})) || warn "extra-apps: ${EXTRA_APPS_FILE} lists no charts"
+install_registry_endpoints "${aliases[@]}"

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Files for the RKE2 tarball install method plus its image list. Install RKE2
+# first, then use the generated registries.yaml so it pulls from the mirror.
+set -euo pipefail
+source "${AIRGAP_ROOT}/lib/generator.sh"
+
+base="https://github.com/rancher/rke2/releases/download/${RKE2_VERSION//+/%2B}"
+add_file "https://get.rke2.io" "rke2-install.sh"
+add_file "${base}/rke2.${TARGET_OS}-${TARGET_ARCH}.tar.gz"
+add_file "${base}/sha256sum-${TARGET_ARCH}.txt"
+add_images_from "${base}/rke2-images.${TARGET_OS}-${TARGET_ARCH}.txt"

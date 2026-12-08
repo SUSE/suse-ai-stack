@@ -1,0 +1,11 @@
+/build/
+/store/
+/dist/
+/out/
+/registry/
+/airgap.conf
+/store-*/
+/build-*/
+/.docker/
+/testsuite/work/
+/testsuite/hauler-lab.conf

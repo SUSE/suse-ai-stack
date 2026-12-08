@@ -1,0 +1,7 @@
+# Extra charts to mirror for the AIF "Apps" catalog.
+# Format: <chartRepo alias> <chart name> <version> [values file]
+# Aliases: see repositories.conf. Values files are relative to this directory
+# and change which images are discovered.
+#
+# application-collection  milvus  5.0.22
+# application-collection  qdrant  1.15.4

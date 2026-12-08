@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# The GPU Operator deploys its operands from a ClusterPolicy, where images are
+# described as {repository, image, version} instead of `image:` strings. Plain
+# template scanning (and Hauler's add-images) therefore misses them, so they
+# are derived here from the effective values.
+set -euo pipefail
+source "${AIRGAP_ROOT}/lib/generator.sh"
+
+release_chart_component gpu-operator
+
+version="$(release_chart gpu-operator '.version')"
+alias="$(release_chart gpu-operator '.repository')"
+tgz="$(pull_chart "${alias}" gpu-operator "${version}")"
+app_version="$(helm show chart "${tgz}" | yq -r '.appVersion')"
+
+effective="${COMPONENT_OUT}/.state/effective-values.yaml"
+helm show values "${tgz}" > "${effective}.defaults"
+yq -P eval-all '. as $i ireduce ({}; . * $i)' "${effective}.defaults" \
+  "${COMPONENT_OUT}/values/gpu-operator.yaml" > "${effective}"
+
+# Operands only deployed for sandbox (VM passthrough / vGPU / Kata) workloads.
+sandbox_only='^(sandboxDevicePlugin|kataSandboxDevicePlugin|vfioManager|vgpuManager|vgpuDeviceManager|kataManager|ccManager)$'
+[[ "$(yq -r '.sandboxWorkloads.enabled == true' "${effective}")" == "true" ]] && sandbox_only='^$'
+
+# Every enabled {repository,image,version} block except the driver itself.
+# (`!= false` on purpose: yq's `//` treats false as unset.)
+SB="${sandbox_only}" APPV="${app_version}" yq -r '
+  to_entries[] | select(.key | test(strenv(SB)) | not) | select((.value | tag) != "!!map" or .value.enabled != false) | .value
+     | .. | select(tag == "!!map" and has("repository") and has("image"))
+     | select(.enabled != false)
+     | select(.repository != "" and .image != "")
+     | [.repository, .image, ((.version // "") | select(. != "") // strenv(APPV))]
+     | join(" ")' "${effective}" \
+| while read -r repo image tag; do
+    [[ "${image}" == "driver" ]] && continue
+    add_image "${repo}/${image}:${tag}"
+  done
+
+# Driver image(s).
+if [[ "$(yq -r '.driver.enabled != false' "${effective}")" == "true" ]]; then
+  drepo="$(yq -r '.driver.repository' "${effective}")"
+  dimage="$(yq -r '.driver.image' "${effective}")"
+  dversion="$(yq -r '.driver.version' "${effective}")"
+  if [[ "$(yq -r '.driver.usePrecompiled // false' "${effective}")" == "true" ]]; then
+    if [[ -z "${GPU_DRIVER_KERNELS}" ]]; then
+      warn "gpu-operator: GPU_DRIVER_KERNELS is empty, precompiled driver image NOT mirrored"
+    fi
+    for k in $(split_list "${GPU_DRIVER_KERNELS}"); do
+      add_image "${drepo}/${dimage}:${dversion}-${k}"
+    done
+  else
+    warn "gpu-operator: driver.usePrecompiled=false, the driver image tag depends on the node OS; add it via images.txt"
+  fi
+fi

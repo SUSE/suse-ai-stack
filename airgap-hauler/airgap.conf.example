@@ -1,0 +1,52 @@
+# Copy to airgap.conf and adjust. Sourced as bash; command-line flags win.
+
+# AIF release to mirror. Charts, Blueprints and platform versions are derived
+# from this release (aif-operator chart + AIF release manifest).
+AIF_VERSION=2.4.0
+
+# Components to include (comma-separated), "all", or empty for the defaults
+# (aif, aif-blueprints). See: ./aif-airgap components
+COMPONENTS=aif,aif-blueprints
+# Full stack on a fresh cluster:
+# COMPONENTS=rke2,cert-manager,local-path-provisioner,rancher,gpu-operator,aif,aif-blueprints
+
+# Image platform. GPU nodes on Grace use linux/arm64.
+PLATFORM=linux/amd64
+
+# Split the haul into chunks for removable media / file size limits.
+# CHUNK_SIZE=4G
+
+# Skip cosign signatures, attestations and SBOMs (smaller haul).
+# EXCLUDE_EXTRAS=true
+
+# --- Component settings -----------------------------------------------------
+
+# gpu-operator: precompiled driver images, one per GPU-node kernel flavour.
+# Tag suffix = <uname -r>-<os>, e.g. 6.12.0-160000.32-default-sles16.0
+# GPU_DRIVER_KERNELS="6.12.0-160000.32-default-sles16.0"
+
+# rancher: use a trimmed image list instead of the full rancher-images.txt.
+# RANCHER_IMAGES_TXT=./my-rancher-images.txt
+
+# rke2: version for the tarball install (default follows the AIF 2.4.0 release manifest).
+# RKE2_VERSION=v1.36.4+rke2r1
+
+# extra-apps: list of additional catalog apps to mirror.
+# EXTRA_APPS_FILE=/path/to/apps.list
+
+# --- Air-gapped side (configure) --------------------------------------------
+# Every ${AIRGAP_*} variable used in values files must be set, e.g.:
+# AIRGAP_RANCHER_HOSTNAME=rancher.example.internal
+
+# ollama-models: models for the blueprints' Ollama component (needs docker/podman).
+# OLLAMA_MODELS=llama3.2:3b,nomic-embed-text:v1.5
+# OLLAMA_PVC_NAMESPACE=suse-ai
+# OLLAMA_PVC_SIZE=50Gi
+# OLLAMA_PVC_STORAGE_CLASS=longhorn   # must provide ReadWriteMany
+
+# Image layout. host-prefixed keeps the source registry in the path
+# (<registry>/<IMAGE_PREFIX>/ghcr.io/suse/aif-ui); needs IMAGE_PREFIX. See docs/AWS-LAB.md.
+# MIRROR_LAYOUT=host-prefixed
+# IMAGE_PREFIX=aif-images
+# REPOSITORIES_CONF=/path/to/repositories.conf
+# extra-images: EXTRA_IMAGES=registry.suse.com/bci/bci-busybox:15.7

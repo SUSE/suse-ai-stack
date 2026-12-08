@@ -1,0 +1,38 @@
+# Install-time values for aif-operator with MIRROR_LAYOUT=host-prefixed.
+# Images keep their source registry in the path
+# (<registry>/${IMAGE_PREFIX}/ghcr.io/suse/aif-operator), so global.imageRegistry
+# cannot be used: the operator and the kubectl helper come from different registries.
+global:
+  kubectl:
+    image:
+      registry: "${AIRGAP_REGISTRY}"
+      repository: "${IMAGE_PREFIX}/registry.suse.com/suse/kubectl"
+      tag: "${KUBECTL_TAG}"
+manager:
+  image:
+    registry: "${AIRGAP_REGISTRY}"
+    repository: "${IMAGE_PREFIX}/ghcr.io/suse/aif-operator"
+    tag: "${OPERATOR_TAG}"
+  allowedRegistryHosts:
+    - "${AIRGAP_REGISTRY_HOST}"
+aiExtension:
+  source:
+    helm:
+      chartURL: "oci://${AIRGAP_REGISTRY}/${AIF_UI_CHART_PATH}"
+      values:
+        image:
+          registry: "${AIRGAP_REGISTRY}"
+          repository: "${IMAGE_PREFIX}/ghcr.io/suse/aif-ui"
+          tag: "${AIF_VERSION}"
+  cleanup:
+    image:
+      registry: "${AIRGAP_REGISTRY}"
+      repository: "${IMAGE_PREFIX}/registry.suse.com/suse/kubectl"
+      tag: "${KUBECTL_TAG}"
+crds:
+  image:
+    registry: "${AIRGAP_REGISTRY}"
+    repository: "${IMAGE_PREFIX}/registry.suse.com/suse/kubectl"
+    tag: "${KUBECTL_TAG}"
+partnerBlueprints:
+  enabled: false

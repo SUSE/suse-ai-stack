@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Derived from the Blueprints shipped inside the aif-operator chart, so a new
+# AIF_VERSION automatically yields the matching chart and image set.
+set -euo pipefail
+source "${AIRGAP_ROOT}/lib/generator.sh"
+
+add_blueprint_charts '^(application-collection|suse-ai-registry)$'
+# shellcheck disable=SC2046
+install_registry_endpoints application-collection suse-ai-registry $(chart_aliases)

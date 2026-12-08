@@ -1,0 +1,6 @@
+# Extended regular expressions (one per line) for discovered references that
+# should not be mirrored. Matches are recorded in images.rejected.
+#
+# The ClusterPolicy template contains `image: <name>` fields that are not image
+# references (the real ones are derived in ./generate).
+^[a-z0-9-]+$
