@@ -47,6 +47,7 @@ Without AWS (free):
   selftest           Unit and local end-to-end tests of the payload shim (no AWS, needs network)
   prepare            Create/update the lab worktree and install the payload shim
   worktree           Print the worktree path
+  controller-cidr    Compare your public IP with the SSH source the lab allows (read-only)
 
 With AWS (billable, resumable, same flags as setup_airgap_lab.sh):
   run [--skip-offline]      prepare, check, then provision and qualify the lab
@@ -193,6 +194,80 @@ preflight() {
   fi
 }
 
+# check_aws_credentials: fail early (before downloads, the 6 GB export or any provisioning) when
+# the credentials in extra_vars.yml are expired or invalid. Read-only STS call, no resources.
+check_aws_credentials() {
+  [[ "${HAULER_LAB_SKIP_AWS_CHECK:-false}" != true ]] || return 0
+  local result status=0
+  result="$(AWS_ACCESS_KEY_ID="$(yq -r '.aws_access_key // ""' "${base_vars}")" \
+            AWS_SECRET_ACCESS_KEY="$(yq -r '.aws_secret_key // ""' "${base_vars}")" \
+            AWS_SESSION_TOKEN="$(yq -r '.aws_session_token // ""' "${base_vars}")" \
+            AWS_REGION="$(yq -r '.aws_region // ""' "${base_vars}")" \
+            python3 -I "${suite_dir}/lib/aws-sts-check.py" 2>&1)" || status=$?
+  case "${status}" in
+    0) ok "AWS credentials accepted (${result})" ;;
+    1) die "AWS rejected the credentials in ${base_vars}: ${result}
+       Temporary (ASIA...) credentials expire after a few hours: refresh aws_access_key, aws_secret_key
+       and aws_session_token in that file and run the command again. Nothing has been created." ;;
+    *) warn "could not verify the AWS credentials (${result}); continuing" ;;
+  esac
+}
+
+# controller_cidr_check: the lab opens SSH to the services node only for the controller's public IP
+# (/32), detected once and then reused from generated/stack-vars.yml. If your IP changed (VPN,
+# another network, reconnected router) SSH times out. Prints "current=<ip> recorded=<cidr> action=<none|update>".
+controller_cidr_check() {
+  local stack_vars="${HAULER_LAB_STACK_VARS:-${worktree}/airgap-lab/generated/stack-vars.yml}" current recorded=""
+  current="$(curl -s --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]')" || current=""
+  [[ "${current}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || current=""
+  [[ -f "${stack_vars}" ]] && recorded="$(yq -r '.airgap_services.controller_cidr // ""' "${stack_vars}")"
+  local action=none
+  if [[ -n "${current}" && -n "${recorded}" && "${recorded}" != "${current}/32" ]]; then action=update; fi
+  printf 'current=%s recorded=%s action=%s\n' "${current:-unknown}" "${recorded:-none}" "${action}"
+}
+
+# Adopt a changed public IP for the SSH rule, unless the user pinned a CIDR explicitly.
+sync_controller_cidr() {
+  [[ -z "${AIF_AIRGAP_CONTROLLER_CIDR:-}" ]] || return 0
+  local info current recorded
+  info="$(controller_cidr_check)"
+  [[ "${info}" == *"action=update"* ]] || return 0
+  current="${info#current=}"; current="${current%% *}"
+  recorded="${info#*recorded=}"; recorded="${recorded%% *}"
+  warn "your public IP is now ${current}, but the lab only allows SSH to the services node from ${recorded}."
+  log "using ${current}/32 (set AIF_AIRGAP_CONTROLLER_CIDR to override); the lab updates the security group in place"
+  export AIF_AIRGAP_CONTROLLER_CIDR="${current}/32"
+}
+
+# stale_inventory <inventory.yml> <file with the current `tofu output -json`>
+# Status 0 when any host of the inventory is not part of the current infrastructure.
+stale_inventory() {
+  local inventory="$1" outputs="$2" host
+  while read -r host; do
+    [[ -n "${host}" ]] || continue
+    grep -qF "\"${host}\"" "${outputs}" || return 0
+  done < <(yq -r '.. | select(tag == "!!map" and has("ansible_host")) | .ansible_host' "${inventory}" 2>/dev/null)
+  return 1
+}
+
+# The lab keeps generated/inventory.yml and discovered-vars.yml across a destroy. After a new
+# provisioning they describe hosts that no longer exist, and the lab would then try to "reopen
+# egress" on them. Move them aside (reversible) when they do not match the current infrastructure.
+drop_stale_lab_files() {
+  local gen="${worktree}/airgap-lab/generated" tf="${worktree}/roles/vm/terraform" outputs ts
+  [[ -f "${gen}/inventory.yml" ]] || return 0
+  [[ "$(tofu -chdir="${tf}" workspace show 2>/dev/null)" == "${workspace}" ]] || return 0
+  outputs="$(mktemp)"
+  tofu -chdir="${tf}" output -json > "${outputs}" 2>/dev/null || true
+  if stale_inventory "${gen}/inventory.yml" "${outputs}"; then
+    ts="$(date +%Y%m%d-%H%M%S)"
+    warn "generated/inventory.yml describes hosts of an earlier, destroyed lab; moving it (and discovered-vars.yml) aside"
+    mv "${gen}/inventory.yml" "${gen}/inventory.yml.stale-${ts}"
+    [[ ! -f "${gen}/discovered-vars.yml" ]] || mv "${gen}/discovered-vars.yml" "${gen}/discovered-vars.yml.stale-${ts}"
+  fi
+  rm -f "${outputs}"
+}
+
 in_lab() { # in_lab <script> [args]
   local script="$1"; shift
   [[ -x "${worktree}/${script}" ]] || die "worktree not prepared; run: hauler-lab prepare"
@@ -204,8 +279,19 @@ in_lab() { # in_lab <script> [args]
 cmd_run() {
   local skip_offline=false
   [[ "${1:-}" == --skip-offline ]] && { skip_offline=true; shift; }
+  # Reject anything the lab's setup script would refuse *before* doing any work (worktree,
+  # downloads, offline check). It accepts at most one of these flags.
+  case "${1:-}" in
+    ""|--status|--prepare-only|--reset-progress|-h|--help) ;;
+    --prepare|prepare|--prepare\ only)
+      die "unknown option '$*'. Did you mean --prepare-only? (run --prepare-only validates the configuration without creating AWS resources)" ;;
+    *) die "unknown option '$*'. Valid: --skip-offline, --status, --prepare-only, --reset-progress" ;;
+  esac
+  (($# <= 1)) || die "too many arguments: '$*' (only one of --status, --prepare-only, --reset-progress is allowed)"
   cmd_prepare
   preflight
+  # A full run or a destroy needs working credentials; --status/--prepare-only/--reset-progress do not.
+  [[ -n "${1:-}" ]] || { check_aws_credentials; sync_controller_cidr; drop_stale_lab_files; }
   case "${1:-}" in
     --status|--reset-progress) ;;                     # no new AWS work
     *) ${skip_offline} || { [[ "${1:-}" == --prepare-only ]] || cmd_offline; } ;;
@@ -214,7 +300,17 @@ cmd_run() {
   in_lab setup_airgap_lab.sh "$@"
 }
 
-cmd_destroy() { in_lab destroy_airgap_lab.sh "$@"; }
+cmd_destroy() {
+  # Without valid credentials the AWS resources cannot be removed and keep billing: say so clearly.
+  [[ -f "${base_vars}" ]] || die "AWS configuration not found: ${base_vars}"
+  check_aws_credentials
+  in_lab destroy_airgap_lab.sh "$@"
+  # The hosts are gone: the files that describe them must not leak into the next lab.
+  local gen="${worktree}/airgap-lab/generated" ts
+  ts="$(date +%Y%m%d-%H%M%S)"
+  [[ ! -f "${gen}/inventory.yml" ]] || mv "${gen}/inventory.yml" "${gen}/inventory.yml.destroyed-${ts}"
+  [[ ! -f "${gen}/discovered-vars.yml" ]] || mv "${gen}/discovered-vars.yml" "${gen}/discovered-vars.yml.destroyed-${ts}"
+}
 
 cmd_clean() {
   [[ -e "${worktree}/.git" ]] || { log "no worktree at ${worktree}"; return 0; }
@@ -243,6 +339,8 @@ case "${cmd}" in
   selftest)  cmd_selftest "$@" ;;
   prepare)   cmd_prepare ;;
   worktree)  printf '%s\n' "${worktree}" ;;
+  controller-cidr) controller_cidr_check ;;
+  inventory-stale) stale_inventory "$@" ;;
   run)       cmd_run "$@" ;;
   destroy)   cmd_destroy "$@" ;;
   clean)     cmd_clean ;;

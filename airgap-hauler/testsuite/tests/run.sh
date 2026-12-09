@@ -82,9 +82,33 @@ check "import rejects a non-bundle directory"   fails_with 'not an aif-airgap bu
 echo "hauler-lab"
 check "help lists the commands"                 bash -c "'${suite_dir}/bin/hauler-lab' help | grep -q 'offline'"
 check "unknown command fails"                   not "${suite_dir}/bin/hauler-lab" frobnicate
+check "run rejects '--prepare only' before doing any work" fails_with 'Did you mean --prepare-only' "${suite_dir}/bin/hauler-lab" run --prepare only
+check "run rejects unknown flags before doing any work"      fails_with 'unknown option' "${suite_dir}/bin/hauler-lab" run --bogus
+check "run rejects extra arguments"                          fails_with 'too many arguments' "${suite_dir}/bin/hauler-lab" run --status --reset-progress
+check "STS check: missing credentials is 'could not check'" bash -c "env -u AWS_ACCESS_KEY_ID python3 -I '${suite_dir}/lib/aws-sts-check.py' >/dev/null 2>&1; [[ \$? == 2 ]]"
+# controller-cidr: stub curl so the test needs no network
+mkdir -p "${tmp}/cidrbin"; printf '#!/bin/sh\necho "$FAKE_IP"\n' > "${tmp}/cidrbin/curl"; chmod +x "${tmp}/cidrbin/curl"
+printf 'airgap_services: {controller_cidr: 10.1.1.1/32}\n' > "${tmp}/sv-old.yml"
+printf 'airgap_services: {controller_cidr: 10.2.2.2/32}\n' > "${tmp}/sv-same.yml"
+cidr() { env PATH="${tmp}/cidrbin:${PATH}" FAKE_IP="$1" HAULER_LAB_STACK_VARS="$2" "${suite_dir}/bin/hauler-lab" controller-cidr; }
+check "controller-cidr: changed IP is detected"       eq "$(cidr 10.2.2.2 "${tmp}/sv-old.yml")"  "current=10.2.2.2 recorded=10.1.1.1/32 action=update"
+check "controller-cidr: same IP needs no change"      eq "$(cidr 10.2.2.2 "${tmp}/sv-same.yml")" "current=10.2.2.2 recorded=10.2.2.2/32 action=none"
+check "controller-cidr: unknown IP is not acted on"   eq "$(cidr oops "${tmp}/sv-old.yml")"      "current=unknown recorded=10.1.1.1/32 action=none"
+# stale inventory detection
+printf 'all:\n  hosts:\n    a: {ansible_host: 1.1.1.1}\n    b: {ansible_host: 2.2.2.2}\n' > "${tmp}/inv.yml"
+printf '{"x":{"value":"1.1.1.1"},"y":{"value":"2.2.2.2"},"z":{"value":"10.0.0.1"}}' > "${tmp}/out-fresh.json"
+printf '{"x":{"value":"1.1.1.1"},"y":{"value":"9.9.9.9"}}' > "${tmp}/out-changed.json"
+printf '{}' > "${tmp}/out-empty.json"
+check "inventory matching the infrastructure is fresh"  bash -c "! '${suite_dir}/bin/hauler-lab' inventory-stale '${tmp}/inv.yml' '${tmp}/out-fresh.json'"
+check "inventory with a replaced host is stale"          "${suite_dir}/bin/hauler-lab" inventory-stale "${tmp}/inv.yml" "${tmp}/out-changed.json"
+check "inventory without any infrastructure is stale"    "${suite_dir}/bin/hauler-lab" inventory-stale "${tmp}/inv.yml" "${tmp}/out-empty.json"
 check "unsupported profile is refused"          fails_with 'unsupported profile' "${suite_dir}/bin/hauler-lab" --profile vendor offline
 
 if ${e2e}; then
+  echo "AWS credential check (network, read-only STS call with bogus credentials)"
+  check "bogus credentials are rejected with the AWS error code" fails_with 'InvalidClientTokenId|SignatureDoesNotMatch|UnrecognizedClient' \
+    env AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY AWS_REGION=eu-central-1 python3 -I "${suite_dir}/lib/aws-sts-check.py"
+
   echo "shim round trip: export -> import into a local registry (profile core, components aif + extra-images)"
   export HAULER_TOOLKIT_DIR="${toolkit}" HAULER_LAB_WORK="${tmp}/work" HAULER_LAB_CACHE="${AIRGAP_CACHE_DIR:-${suite_dir}/work/cache}"
   export HAULER_LAB_COMPONENTS="aif,extra-images"
