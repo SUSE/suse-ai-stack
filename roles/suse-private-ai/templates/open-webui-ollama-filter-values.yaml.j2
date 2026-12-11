@@ -1,0 +1,16 @@
+openWebUI:
+  url: http://{{ openwebui_release_name }}.{{ suse_private_ai_namespace }}.svc.cluster.local:80
+  podSelector: app.kubernetes.io/component=open-webui,app.kubernetes.io/instance={{ openwebui_release_name }}
+admin:
+  existingSecret: {{ openwebui_ollama_filter_admin_secret }}
+function:
+  active: {{ openwebui_ollama_filter_active | bool | to_json }}
+  global: {{ openwebui_ollama_filter_global | bool | to_json }}
+  valves: {{ openwebui_ollama_filter_valves | to_json }}
+removePipelineIds: {{ (['suse_ai_filter'] if (pipelines_enabled | bool and openwebui_ollama_filter_replace_pipelines_filter | bool) else []) | to_json }}
+image:
+  registry: ""
+  repository: {{ openwebui_ollama_filter_image.split(':')[:-1] | join(':') }}
+  tag: "{{ openwebui_ollama_filter_image.split(':')[-1] }}"
+imagePullSecrets:
+  - name: {{ appco_secret }}

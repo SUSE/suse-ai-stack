@@ -69,7 +69,7 @@ pipelines:
     storageClass: {{ storage_class }}
   extraEnvVars:
   - name: PIPELINES_URLS
-{% if enable_suse_observability | default(false) %}
+{% if enable_suse_observability | default(false) and not (openwebui_ollama_filter_enabled | bool and openwebui_ollama_filter_replace_pipelines_filter | bool) %}
     value: "{{ pipelines_observability }};{{ pipelines_default }}"
 {% else %}
     value: "{{ pipelines_default }}"
@@ -99,6 +99,27 @@ extraEnvVars:
   value: "sentence-transformers/all-MiniLM-L6-v2"
 - name: INSTALL_NLTK_DATASETS
   value: "true"
+{% if openwebui_ollama_filter_enabled | bool %}
+# Native OTel export used by the SUSE AI Ollama Filter Function.
+- name: OTEL_POD_UID
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.uid
+- name: ENABLE_OTEL
+  value: "true"
+- name: ENABLE_OTEL_TRACES
+  value: "true"
+- name: ENABLE_OTEL_METRICS
+  value: "true"
+- name: OTEL_EXPORTER_OTLP_ENDPOINT
+  value: "{{ openwebui_otel_endpoint }}"
+- name: OTEL_EXPORTER_OTLP_INSECURE
+  value: "true"
+- name: OTEL_SERVICE_NAME
+  value: "{{ openwebui_otel_service_name }}"
+- name: OTEL_RESOURCE_ATTRIBUTES
+  value: "service.namespace={{ suse_private_ai_namespace }},service.instance.id=$(OTEL_POD_UID),k8s.pod.uid=$(OTEL_POD_UID),suse.ai.product=open-webui"
+{% endif %}
 {% if enable_milvus %}
 - name: VECTOR_DB
   value: "milvus"

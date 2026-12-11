@@ -93,3 +93,26 @@ vllm_release_name: vllm
 vllm_model_url: "microsoft/Phi-3-mini-4k-instruct"
 
 storage_class: "{% if cloud_provider is defined and cloud_provider == 'aws' and enable_longhorn %}longhorn{% else %}local-path{% endif %}"
+
+# Native Open WebUI Filter Function for Ollama telemetry (SUSE AI Observability).
+# When enabled, Open WebUI exports its native OTel traces and metrics and the
+# charts/open-webui-ollama-filter release installs, updates and activates the
+# Function through the Open WebUI admin API, using the admin account above.
+# When disabled, nothing is installed or changed. To deactivate a Function the
+# Stack installed before, keep it enabled and set openwebui_ollama_filter_active.
+openwebui_ollama_filter_enabled: false
+openwebui_ollama_filter_active: true
+openwebui_ollama_filter_global: true
+openwebui_ollama_filter_release_name: open-webui-ollama-filter
+openwebui_ollama_filter_admin_secret: open-webui-ollama-filter-admin
+# Managed valves, merged over the stored ones. Endpoints map Kubernetes
+# Services to already discovered OTel services; see the extension README.
+openwebui_ollama_filter_valves:
+  enabled: true
+  priority: 0
+  caller_namespace: "{{ suse_private_ai_namespace }}"
+# The old Pipelines filter exports the same calls. With the native filter it is
+# no longer downloaded and is removed from the Pipelines servers.
+openwebui_ollama_filter_replace_pipelines_filter: true
+openwebui_otel_endpoint: http://opentelemetry-collector.observability.svc.cluster.local:4317
+openwebui_otel_service_name: open-webui

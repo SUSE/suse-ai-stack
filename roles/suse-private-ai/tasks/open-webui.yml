@@ -76,6 +76,15 @@
     src: ~/open_webui_user_create.json
     body_format: json
     remote_src: true
+    status_code: [200, 400]
+  # A re-run finds the account already registered; that is the desired state.
+  register: open_webui_signup
+  until: open_webui_signup.status == 200 or 'already registered' in (open_webui_signup.json.detail | default(''))
+  failed_when: open_webui_signup.status != 200 and 'already registered' not in (open_webui_signup.json.detail | default(''))
   retries: 10
   delay: 120
   when: not (deploy_rancher_only | default(False) | bool)
+
+- name: Install the Open WebUI Ollama filter
+  include_tasks: open-webui-ollama-filter.yml
+  when: openwebui_ollama_filter_enabled | bool and not (deploy_rancher_only | default(False) | bool)

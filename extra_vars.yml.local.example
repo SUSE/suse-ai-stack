@@ -259,6 +259,13 @@ enable_suse_observability: false
 #
 suse_observability_license: <your SUSE Observability license>
 
+#
+# Install the native Open WebUI Filter Function for Ollama telemetry. Open WebUI
+# then exports native OTel traces and metrics to openwebui_otel_endpoint and the
+# old Pipelines observability filter is replaced. See charts/open-webui-ollama-filter.
+#
+openwebui_ollama_filter_enabled: false
+
 # Install openwebui pipelines
 #
 pipelines_enabled: true
