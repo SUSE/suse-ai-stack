@@ -1,8 +1,10 @@
 global:
   imagePullSecrets:
   - {{ appco_secret }}
+{% if suse_ai_observability_extension_image_tag | default(none) not in [none, ''] %}
 image:
-  tag: "{{ suse_ai_observability_extension_image_tag }}"
+  tag: {{ suse_ai_observability_extension_image_tag | string | to_json }}
+{% endif %}
 serverUrl: {{ suse_observability_server_url }}
 apiToken: {{ suse_observability_api_token }}
 tokenType: service
