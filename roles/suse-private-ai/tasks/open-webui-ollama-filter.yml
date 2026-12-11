@@ -1,0 +1,55 @@
+# Installs, updates and activates the SUSE AI Ollama Filter Function through
+# the charts/open-webui-ollama-filter release. The release's hook Job runs on
+# every install and upgrade, so each playbook run re-verifies the Function.
+
+- name: Store the Open WebUI admin credentials for the filter reconciler
+  shell: kubectl apply -n {{ suse_private_ai_namespace }} -f -
+  args:
+    stdin: "{{ lookup('template', 'open-webui-ollama-filter-secret.json.j2') }}"
+  register: filter_secret_result
+  changed_when: "'unchanged' not in filter_secret_result.stdout"
+  no_log: true
+
+# The Job reuses the running Open WebUI image: it only needs python3, and the
+# image is already pulled and mirrored for air-gapped installs.
+- name: Read the Open WebUI image
+  shell: >
+    kubectl -n {{ suse_private_ai_namespace }} get statefulset {{ openwebui_release_name }}
+    -o jsonpath='{.spec.template.spec.containers[?(@.name=="open-webui")].image}'
+  register: filter_image_result
+  changed_when: false
+  failed_when: filter_image_result.rc != 0 or filter_image_result.stdout == ""
+
+- name: Set the filter reconciler image
+  set_fact:
+    openwebui_ollama_filter_image: "{{ filter_image_result.stdout }}"
+
+- name: Copy the open-webui-ollama-filter chart
+  copy:
+    src: "{{ role_path }}/../../charts/open-webui-ollama-filter/"
+    dest: ~/open-webui-ollama-filter-chart/
+
+- name: Copy open-webui-ollama-filter-values.yaml
+  template:
+    src: open-webui-ollama-filter-values.yaml.j2
+    dest: ~/open-webui-ollama-filter-values.yaml
+
+- name: Install or update the Open WebUI Ollama filter
+  shell: >
+    helm upgrade --install {{ openwebui_ollama_filter_release_name }} ./open-webui-ollama-filter-chart
+    -n {{ suse_private_ai_namespace }} -f open-webui-ollama-filter-values.yaml --timeout 15m
+  register: filter_deploy_result
+  until: filter_deploy_result.rc == 0
+  retries: 2
+  delay: 30
+
+- name: Read the filter reconciliation result
+  shell: >
+    kubectl -n {{ suse_private_ai_namespace }} logs -l job-name={{ openwebui_ollama_filter_release_name }} --tail=200
+    | grep '"event": "result"' | tail -1
+  register: filter_result
+  changed_when: false
+
+- name: Show the filter reconciliation result
+  debug:
+    msg: "{{ filter_result.stdout | from_json }}"

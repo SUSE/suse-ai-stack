@@ -1,0 +1,56 @@
+# Open WebUI release that receives the Function. The Job runs in the release
+# namespace and calls the in-cluster Service, not the Ingress.
+openWebUI:
+  url: http://open-webui:80
+  # Pods restarted, one at a time, after the Function source changes. Open
+  # WebUI keeps the first installed wrapper until its worker restarts.
+  podSelector: app.kubernetes.io/component=open-webui,app.kubernetes.io/instance=open-webui
+  restartOnSourceUpdate: true
+
+# Existing Secret with the credentials of an Open WebUI admin account. The
+# chart never creates or prints it.
+admin:
+  existingSecret: open-webui-ollama-filter-admin
+  emailKey: email
+  passwordKey: password
+
+function:
+  # Stable Function ID. Changing it creates a second Function.
+  id: suse_ai_ollama
+  name: SUSE AI Ollama observability
+  description: Correlated provider telemetry for Open WebUI 0.6.41 and 0.13.0 with Ollama.
+  active: true
+  # A global filter applies to every model, without per-model filterIds.
+  global: true
+  # Managed valves, merged over the stored valves. See
+  # integrations/open-webui/README.md in suse-ai-observability-extension.
+  valves:
+    enabled: true
+    priority: 0
+
+# IDs of legacy Pipelines filters that export the same telemetry and are
+# removed from every connected Pipelines server, e.g. [suse_ai_filter]. Also
+# remove their URL from PIPELINES_URLS, or Pipelines downloads them again.
+removePipelineIds: []
+
+# Any image with python3 works. The default is the Open WebUI image of the
+# Stack, so no extra image has to be mirrored.
+image:
+  registry: dp.apps.rancher.io
+  repository: containers/open-webui
+  tag: 0.6.41-14.20
+  pullPolicy: IfNotPresent
+imagePullSecrets:
+  - name: application-collection
+
+job:
+  # Seconds the reconciler waits for Open WebUI, the admin sign-in and pod
+  # restarts before it fails.
+  timeoutSeconds: 600
+  backoffLimit: 2
+  resources:
+    requests:
+      cpu: 10m
+      memory: 64Mi
+    limits:
+      memory: 256Mi

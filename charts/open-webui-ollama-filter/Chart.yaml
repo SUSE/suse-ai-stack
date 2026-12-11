@@ -1,0 +1,13 @@
+apiVersion: v2
+name: open-webui-ollama-filter
+description: >-
+  Installs, updates and activates the SUSE AI Ollama observability Filter
+  Function in an existing Open WebUI release through its admin API.
+type: application
+# Bump on every change to the chart, the reconciler or the vendored Function.
+version: 0.1.0
+# Version of the vendored Function (files/suse_ai_ollama.py).
+appVersion: "0.2.0"
+annotations:
+  suse.ai/function-source: https://github.com/SUSE/suse-ai-observability-extension/blob/10c4375318e05ca6392f7feef5b94deab1e39b04/integrations/open-webui/suse_ai_ollama.py
+  suse.ai/function-sha256: 397fe32ec97b1bed9e78acfc036e5250e28ec2da6c646c057d0f911b7ad1252b
