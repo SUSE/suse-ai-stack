@@ -18,6 +18,7 @@ oci://dp.apps.rancher.io/charts/pytorch:0.3.2
 oci://dp.apps.rancher.io/charts/suse-ai-deployer:1.2.3
 oci://dp.apps.rancher.io/charts/suse-ai-deployer:1.2.1
 oci://dp.apps.rancher.io/charts/suse-ai-deployer:1.2.0
+oci://dp.apps.rancher.io/charts/suse-ai-observability-extension:3.1.0
 oci://dp.apps.rancher.io/charts/suse-ai-observability-extension:2.2.0
 oci://dp.apps.rancher.io/charts/suse-ai-observability-extension:2.1.0
 oci://dp.apps.rancher.io/charts/suse-ai-observability-extension:2.0.0
