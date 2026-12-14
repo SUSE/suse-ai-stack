@@ -1,0 +1,15 @@
+# Opt-in Fleet bundle for the SUSE AI Ollama Filter Function. Add
+# ./charts/open-webui-ollama-filter to the GitRepo paths after the
+# prerequisites in fleet/manifests/README.md. It deploys into the GitRepo
+# target namespace, next to the open-webui bundle.
+helm:
+  releaseName: open-webui-ollama-filter
+  # The post-install/post-upgrade Job waits for Open WebUI and the admin
+  # sign-in; Helm waits for that Job.
+  timeoutSeconds: 900
+  values:
+    image:
+      # Image of fleet/applications/open-webui (chart 8.19.0), already pulled.
+      tag: "0.6.41"
+    imagePullSecrets:
+      - name: application-collection
