@@ -1,0 +1,56 @@
+- name: Check the native Collector values without a cluster
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../defaults/main.yml
+  vars:
+    otel_secret_versions:
+      results: [{stdout: '12'}]
+    values: "{{ lookup('template', playbook_dir ~ '/../templates/otel-values.yaml.j2') | from_yaml }}"
+    env: "{{ values.extraEnvs | selectattr('value', 'defined') | list | items2dict(key_name='name', value_name='value') }}"
+  tasks:
+    - name: Use the packaged configuration and preserve OTLP transport
+      ansible.builtin.assert:
+        that:
+          - not values.configMap.create
+          - values.command.extraArgs[0] == '--config=/otelcol/collector-config.yaml'
+          - env.OTLP_ENDPOINT == item.authority
+          - env.OTLP_INSECURE == item.insecure
+      vars:
+        endpoint: "{{ item.endpoint }}"
+      loop:
+        - {endpoint: 'http://collector.svc:4317', authority: 'collector.svc:4317', insecure: 'true'}
+        - {endpoint: 'https://backend.example', authority: 'backend.example:443', insecure: 'false'}
+        - {endpoint: 'collector.svc:4317', authority: 'collector.svc:4317', insecure: 'false'}
+        - {endpoint: 'http://[::1]:4317/', authority: '[::1]:4317', insecure: 'true'}
+
+    - name: Check dedicated-cluster identity and custom vLLM discovery
+      ansible.builtin.assert:
+        that:
+          - env.K8S_CLUSTER_NAME == 'suse-ai'
+          - env.VLLM_METRICS_PORT == '0'
+          - custom_job.kubernetes_sd_configs[0].namespaces.names == ['inference']
+          - custom_job.relabel_configs[0].regex == '.*engine.*'
+          - custom_job.relabel_configs[1].regex == '.*:8100'
+          - overlay.service.pipelines['metrics/prometheus'].receivers == ['prometheus', 'prometheus/vllm']
+      vars:
+        suse_ai_cluster: {}
+        enable_vllm_deployment: true
+        otel_vllm_namespace: inference
+        otel_vllm_release_name: engine
+        otel_vllm_metrics_port: 8100
+        overlay: "{{ env.VLLM_SCRAPE_CONFIG | from_yaml }}"
+        custom_job: "{{ overlay.receivers['prometheus/vllm'].config.scrape_configs[0] }}"
+
+    - name: Keep inactive product profiles and credentials out of the pod
+      ansible.builtin.assert:
+        that:
+          - values.command.extraArgs == ['--config=/otelcol/collector-config.yaml']
+          - env.VLLM_METRICS_PORT == '0'
+          - "'ELASTICSEARCH_PASSWORD' not in values.extraEnvs | map(attribute='name')"
+      vars:
+        enable_vllm_deployment: false
+        otel_scrape_milvus: false
+        otel_scrape_qdrant: false
+        otel_scrape_opensearch: false

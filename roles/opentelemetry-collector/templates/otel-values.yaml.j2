@@ -1,334 +1,125 @@
+{% set vllm_enabled = enable_vllm_deployment | default(false) | bool %}
+{% set custom_vllm = vllm_enabled and (otel_vllm_release_name != 'vllm' or otel_vllm_namespace != otel_suse_ai_namespace) %}
+{% set url = (endpoint if '://' in endpoint else 'https://' ~ endpoint) | urlsplit %}
+{% set authority = url.netloc if url.port else url.netloc ~ (':443' if url.scheme == 'https' else ':80') %}
 global:
-  imagePullSecrets:
-  - {{ suse_ai_registry_secret }}
-extraEnvs:
-  - name: K8S_CLUSTER_NAME
-    value: "{{ otel_cluster_name }}"
-  - name: SUSE_AI_NAMESPACE
-    value: "{{ otel_suse_ai_namespace }}"
-extraEnvsFrom:
-  - secretRef:
-      name: {{ otel_secret }}
+  imagePullSecrets: {{ ([suse_ai_registry_secret] if suse_ai_registry_secret else []) | to_json }}
 mode: deployment
+image:
+  registry: {{ otel_collector_image_registry | to_json }}
+  repository: {{ otel_collector_image_repository | to_json }}
+  tag: {{ otel_collector_image_tag | string | to_json }}
+  pullPolicy: IfNotPresent
+configMap:
+  create: false
+  existingName: ""
+command:
+  name: otelcol/otelcol-custom
+  extraArgs:
+    - --config=/otelcol/collector-config.yaml
+{% for name, enabled in [('milvus', otel_scrape_milvus), ('qdrant', otel_scrape_qdrant), ('opensearch', otel_scrape_opensearch)] %}
+{% if enabled | bool %}
+    - --config=/otelcol/{{ name }}.yaml
+{% endif %}
+{% endfor %}
+{% if custom_vllm %}
+    - --config=env:VLLM_SCRAPE_CONFIG
+{% endif %}
+podSecurityContext:
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+podAnnotations:
+  suse.com/collector-secret-versions: {{ otel_secret_versions.results | map(attribute='stdout') | join('-') | to_json }}
+{% if otel_ca_configmap %}
+  suse.com/collector-ca-version: {{ otel_ca_version.stdout | to_json }}
+extraVolumes:
+  - name: ca-bundle
+    configMap:
+      name: {{ otel_ca_configmap | to_json }}
+extraVolumeMounts:
+  - name: ca-bundle
+    mountPath: /etc/ssl/certs/ca-certificates.crt
+    subPath: ca-certificates.crt
+    readOnly: true
+{% endif %}
+extraEnvs:
+  - name: API_KEY
+    valueFrom:
+      secretKeyRef:
+        name: {{ otel_secret | to_json }}
+        key: API_KEY
+  - name: K8S_CLUSTER_NAME
+    value: {{ otel_cluster_name | to_json }}
+  - name: SUSE_AI_NAMESPACE
+    value: {{ otel_suse_ai_namespace | to_json }}
+  - name: GPU_NAMESPACE
+    value: {{ otel_gpu_operator_namespace | to_json }}
+  - name: OTLP_ENDPOINT
+    value: {{ authority | to_json }}
+  - name: OTLP_INSECURE
+    value: {{ ((otel_otlp_insecure | default(url.scheme == 'http') | bool) | ternary('true', 'false')) | to_json }}
+  # Kubernetes Service ports start at 1. Port 0 leaves the bundled vLLM job without targets.
+  - name: VLLM_METRICS_PORT
+    value: {{ (otel_vllm_metrics_port if vllm_enabled and not custom_vllm else 0) | string | to_json }}
+{% if custom_vllm %}
+  - name: VLLM_SCRAPE_CONFIG
+    value: |
+      receivers:
+        prometheus/vllm:
+          config:
+            scrape_configs:
+              - job_name: vllm
+                scrape_interval: 10s
+                kubernetes_sd_configs:
+                  - role: endpoints
+                    namespaces: {names: [{{ otel_vllm_namespace | to_json }}]}
+                relabel_configs:
+                  - {source_labels: [__meta_kubernetes_service_name], action: keep, regex: {{ ('.*' ~ (otel_vllm_release_name | regex_escape) ~ '.*') | to_json }} }
+                  - {source_labels: [__address__], action: keep, regex: {{ ('.*:' ~ otel_vllm_metrics_port) | to_json }} }
+                  - {source_labels: [__meta_kubernetes_service_name], target_label: service_name}
+                  - {source_labels: [__meta_kubernetes_namespace], target_label: service_namespace}
+                  - {target_label: gen_ai_system, replacement: vllm}
+                  - {target_label: suse_ai_product, replacement: vllm}
+                  - {source_labels: [__meta_kubernetes_pod_uid], target_label: k8s_pod_uid}
+                  - {source_labels: [__meta_kubernetes_pod_node_name], target_label: k8s_node_name}
+                  - {source_labels: [__meta_kubernetes_namespace], target_label: k8s_namespace_name}
+      service:
+        pipelines:
+          metrics/prometheus:
+            receivers: [prometheus, prometheus/vllm]
+{% endif %}
+{% if otel_scrape_milvus | bool and otel_milvus_endpoint %}
+  - name: MILVUS_METRICS_ENDPOINT
+    value: {{ otel_milvus_endpoint | to_json }}
+{% endif %}
+{% if otel_scrape_qdrant | bool and otel_qdrant_endpoint %}
+  - name: QDRANT_METRICS_ENDPOINT
+    value: {{ otel_qdrant_endpoint | to_json }}
+{% endif %}
+{% if otel_scrape_opensearch | bool %}
+  - name: ELASTICSEARCH_ENDPOINT
+    value: {{ otel_opensearch_endpoint | to_json }}
+  - name: ELASTICSEARCH_USERNAME
+    value: {{ otel_opensearch_username | to_json }}
+  - name: ELASTICSEARCH_PASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: {{ (otel_opensearch_existing_secret or otel_secret) | to_json }}
+        key: {{ otel_opensearch_secret_key | to_json }}
+{% endif %}
+ports:
+  metrics:
+    enabled: true
 clusterRole:
   create: true
   rules:
     - apiGroups: [""]
-      resources: ["pods", "nodes", "endpoints", "services"]
-      verbs: ["get", "list", "watch"]
-image:
-  registry: {{ otel_collector_image_registry }}
-  repository: {{ otel_collector_image_repository }}
-  tag: {{ otel_collector_image_tag }}
-  pullPolicy: Always
-ports:
-  metrics:
-    enabled: true
-presets:
-  kubernetesAttributes:
-    enabled: true
-    extractAllPodLabels: true
-config:
-  receivers:
-{% if otel_scrape_opensearch %}
-    elasticsearch:
-      endpoint: "{{ otel_opensearch_endpoint }}"
-      username: "{{ otel_opensearch_username }}"
-      password: "{{ otel_opensearch_password }}"
-      tls:
-        insecure_skip_verify: true
-      collection_interval: 10s
-      metrics:
-        elasticsearch.node.fs.disk.total:
-          enabled: true
-        elasticsearch.node.fs.disk.available:
-          enabled: true
-{% endif %}
-    prometheus:
-      config:
-        scrape_configs:
-          - job_name: 'gpu-metrics'
-            scrape_interval: 10s
-            scheme: http
-            kubernetes_sd_configs:
-              - role: endpoints
-                namespaces:
-                  names:
-                    - {{ otel_gpu_operator_namespace }}
-{% if otel_scrape_milvus %}
-          - job_name: 'milvus'
-            scrape_interval: 15s
-            metrics_path: '/metrics'
-
-            static_configs:
-              - targets: ['{{ otel_milvus_endpoint }}']
-{% endif %}
-{% if otel_scrape_qdrant %}
-          - job_name: 'qdrant'
-            scrape_interval: 10s
-            metrics_path: '/metrics'
-            static_configs:
-              - targets: ['{{ otel_qdrant_endpoint }}']
-{% endif %}
-{% if enable_vllm_deployment | default(false) %}
-          - job_name: 'vllm'
-            scrape_interval: 10s
-            scheme: http
-            kubernetes_sd_configs:
-              - role: service
-            relabel_configs:
-              - source_labels: [__meta_kubernetes_namespace]
-                action: keep
-                regex: '{{ otel_vllm_namespace }}'
-
-              - source_labels: [__meta_kubernetes_service_name]
-                action: keep
-                regex: '.*{{ otel_vllm_release_name }}.*'
-{% endif %}
-  exporters:
-    topology:
-      endpoint: {{ otel_topology_endpoint }}
-      api_key: ${env:API_KEY}
-      instance_url: ${env:K8S_CLUSTER_NAME}
-      namespace: ${env:SUSE_AI_NAMESPACE}
-      tls:
-        insecure_skip_verify: true
-    otlp:
-      endpoint: {{ endpoint }}
-      headers:
-        Authorization: "SUSEObservability ${env:API_KEY}"
-      tls:
-        insecure: true
-  processors:
-{% if otel_scrape_opensearch %}
-    resource/elasticsearch:
-      attributes:
-        - key: suse.ai.managed
-          value: "true"
-          action: insert
-        - key: suse.ai.component.name
-          value: "opensearch"
-          action: insert
-        - key: suse.ai.component.type
-          value: "search-engine"
-          action: insert
-        - key: service.name
-          value: "opensearch"
-          action: insert
-        - key: service.namespace
-          value: ${env:SUSE_AI_NAMESPACE}
-          action: insert
-        - key: k8s.namespace.name
-          value: ${env:SUSE_AI_NAMESPACE}
-          action: upsert
-        - key: service.instance.id
-          value: "opensearch-cluster"
-          action: insert
-{% endif %}
-    transform/vllm:
-      error_mode: ignore
-      metric_statements:
-        - context: resource
-          statements:
-            - set(attributes["suse.ai.managed"], "true") where attributes["service.name"] == "vllm"
-            - set(attributes["suse.ai.component.name"], "vllm") where attributes["service.name"] == "vllm"
-            - set(attributes["suse.ai.component.type"], "inference-engine") where attributes["service.name"] == "vllm"
-            - set(attributes["service.instance.id"], "vllm") where attributes["service.name"] == "vllm"
-            - set(attributes["k8s.namespace.name"], attributes["service.namespace"]) where attributes["service.name"] == "vllm" and attributes["service.namespace"] != nil
-            - set(attributes["k8s.namespace.name"], "${env:SUSE_AI_NAMESPACE}") where attributes["service.name"] == "vllm" and attributes["service.namespace"] == nil
-    transform/qdrant:
-      error_mode: ignore
-      metric_statements:
-        - context: resource
-          statements:
-            - set(attributes["suse.ai.managed"], "true") where attributes["service.name"] == "qdrant"
-            - set(attributes["suse.ai.component.name"], "qdrant") where attributes["service.name"] == "qdrant"
-            - set(attributes["suse.ai.component.type"], "vectordb") where attributes["service.name"] == "qdrant"
-            - set(attributes["k8s.namespace.name"], attributes["service.namespace"]) where attributes["service.name"] == "qdrant" and attributes["service.namespace"] != nil
-            - set(attributes["k8s.namespace.name"], "${env:SUSE_AI_NAMESPACE}") where attributes["service.name"] == "qdrant" and attributes["service.namespace"] == nil
-    transform/milvus:
-      error_mode: ignore
-      metric_statements:
-        - context: resource
-          statements:
-            - set(attributes["suse.ai.managed"], "true") where attributes["service.name"] == "milvus"
-            - set(attributes["suse.ai.component.name"], "milvus") where attributes["service.name"] == "milvus"
-            - set(attributes["suse.ai.component.type"], "vectordb") where attributes["service.name"] == "milvus"
-            - set(attributes["k8s.namespace.name"], attributes["service.namespace"]) where attributes["service.name"] == "milvus" and attributes["service.namespace"] != nil
-            - set(attributes["k8s.namespace.name"], "${env:SUSE_AI_NAMESPACE}") where attributes["service.name"] == "milvus" and attributes["service.namespace"] == nil
-    tail_sampling:
-      decision_wait: 10s
-      policies:
-      - name: rate-limited-composite
-        type: composite
-        composite:
-          max_total_spans_per_second: 500
-          policy_order: [errors, slow-traces, rest]
-          composite_sub_policy:
-          - name: errors
-            type: status_code
-            status_code:
-              status_codes: [ ERROR ]
-          - name: slow-traces
-            type: latency
-            latency:
-              threshold_ms: 1000
-          - name: rest
-            type: always_sample
-          rate_allocation:
-          - policy: errors
-            percent: 33
-          - policy: slow-traces
-            percent: 33
-          - policy: rest
-            percent: 34
-    resource:
-      attributes:
-      - key: k8s.cluster.name
-        action: insert
-        value: ${env:K8S_CLUSTER_NAME}
-      - key: service.instance.id
-        from_attribute: k8s.pod.uid
-        action: insert
-    filter/genai-metrics-only:
-      error_mode: ignore
-      metrics:
-        metric:
-          - not(IsMatch(name, "gen_ai\\..*"))
-    groupbyattrs/infer-providers:
-      keys:
-        - gen_ai.provider.name
-    transform/infer-providers:
-      error_mode: ignore
-      metric_statements:
-        - context: resource
-          statements:
-            - set(attributes["service.name"], attributes["gen_ai.provider.name"]) where attributes["gen_ai.provider.name"] != nil
-            - set(attributes["service.instance.id"], attributes["gen_ai.provider.name"]) where attributes["gen_ai.provider.name"] != nil
-            - set(attributes["suse.ai.managed"], "true") where attributes["gen_ai.provider.name"] != nil
-            - set(attributes["suse.ai.component.name"], attributes["gen_ai.provider.name"]) where attributes["gen_ai.provider.name"] != nil
-            - set(attributes["suse.ai.component.type"], "inference-engine") where attributes["gen_ai.provider.name"] != nil
-            - set(attributes["k8s.namespace.name"], attributes["service.namespace"]) where attributes["gen_ai.provider.name"] != nil and attributes["service.namespace"] != nil
-            - set(attributes["k8s.namespace.name"], "${env:SUSE_AI_NAMESPACE}") where attributes["gen_ai.provider.name"] != nil and attributes["service.namespace"] == nil
-    groupbyattrs/infer-models:
-      keys:
-        - gen_ai.request.model
-        - gen_ai.provider.name
-    transform/infer-models:
-      error_mode: ignore
-      metric_statements:
-        - context: resource
-          statements:
-            - set(attributes["service.name"], attributes["gen_ai.request.model"]) where attributes["gen_ai.request.model"] != nil
-            - set(attributes["service.instance.id"], attributes["gen_ai.request.model"]) where attributes["gen_ai.request.model"] != nil
-            - set(attributes["suse.ai.managed"], "true") where attributes["gen_ai.request.model"] != nil
-            - set(attributes["suse.ai.component.name"], attributes["gen_ai.request.model"]) where attributes["gen_ai.request.model"] != nil
-            - set(attributes["suse.ai.component.type"], "llm-model") where attributes["gen_ai.request.model"] != nil
-            - set(attributes["k8s.namespace.name"], attributes["service.namespace"]) where attributes["gen_ai.request.model"] != nil and attributes["service.namespace"] != nil
-            - set(attributes["k8s.namespace.name"], "${env:SUSE_AI_NAMESPACE}") where attributes["gen_ai.request.model"] != nil and attributes["service.namespace"] == nil
-    filter/exclude-already-tagged:
-      error_mode: ignore
-      metrics:
-        resource:
-          - attributes["suse.ai.component.name"] != nil
-    transform/infer-applications:
-      error_mode: ignore
-      metric_statements:
-        - context: resource
-          statements:
-            - set(attributes["suse.ai.managed"], "true")
-            - set(attributes["suse.ai.component.type"], "application")
-            - set(attributes["suse.ai.component.name"], attributes["service.name"])
-            - set(attributes["k8s.namespace.name"], attributes["service.namespace"]) where attributes["service.namespace"] != nil
-            - set(attributes["k8s.namespace.name"], "${env:SUSE_AI_NAMESPACE}") where attributes["service.namespace"] == nil
-    filter/genai-spans:
-      error_mode: ignore
-      traces:
-        span:
-          - attributes["gen_ai.request.model"] == nil
-    groupbyattrs/model-relations:
-      keys:
-        - gen_ai.provider.name
-    transform/model-relations:
-      error_mode: ignore
-      trace_statements:
-        - context: resource
-          statements:
-            - set(attributes["service.name"], attributes["gen_ai.provider.name"]) where attributes["gen_ai.provider.name"] != nil
-            - set(attributes["service.instance.id"], attributes["gen_ai.provider.name"]) where attributes["gen_ai.provider.name"] != nil
-        - context: span
-          statements:
-            - set(attributes["peer.service"], attributes["gen_ai.request.model"]) where attributes["gen_ai.request.model"] != nil
-    transform/provider-relations:
-      error_mode: ignore
-      trace_statements:
-        - context: span
-          statements:
-            - set(attributes["peer.service"], resource.attributes["gen_ai.provider.name"]) where resource.attributes["gen_ai.provider.name"] != nil
-    filter/dropMissingK8sAttributes:
-      error_mode: ignore
-      traces:
-        span:
-          - resource.attributes["k8s.node.name"] == nil
-          - resource.attributes["k8s.pod.uid"] == nil
-          - resource.attributes["k8s.namespace.name"] == nil
-          - resource.attributes["k8s.pod.name"] == nil
-  connectors:
-    spanmetrics:
-      metrics_expiration: 5m
-      namespace: otel_span
-    routing/traces:
-      error_mode: ignore
-      table:
-      - statement: route()
-        pipelines: [traces/sampling, traces/spanmetrics, traces/model-relations, traces/provider-relations, traces/topology]
-  service:
-    extensions:
-      - health_check
-    pipelines:
-      traces:
-        receivers: [otlp, jaeger]
-        processors: [filter/dropMissingK8sAttributes, memory_limiter, resource]
-        exporters: [routing/traces]
-      traces/spanmetrics:
-        receivers: [routing/traces]
-        processors: []
-        exporters: [spanmetrics]
-      traces/sampling:
-        receivers: [routing/traces]
-        processors: [tail_sampling, batch]
-        exporters: [debug, otlp]
-      metrics:
-        receivers: [otlp, spanmetrics, prometheus]
-        processors: [memory_limiter, transform/qdrant, transform/milvus, transform/vllm, resource, batch]
-        exporters: [debug, otlp]
-      metrics/infer-providers:
-        receivers: [otlp]
-        processors: [filter/genai-metrics-only, groupbyattrs/infer-providers, transform/infer-providers, resource, batch]
-        exporters: [otlp]
-      metrics/infer-models:
-        receivers: [otlp]
-        processors: [filter/genai-metrics-only, groupbyattrs/infer-models, transform/infer-models, resource, batch]
-        exporters: [otlp]
-      metrics/infer-applications:
-        receivers: [otlp]
-        processors: [filter/genai-metrics-only, filter/exclude-already-tagged, transform/infer-applications, resource, batch]
-        exporters: [otlp]
-      traces/model-relations:
-        receivers: [routing/traces]
-        processors: [filter/genai-spans, groupbyattrs/model-relations, transform/model-relations, batch]
-        exporters: [otlp]
-      traces/provider-relations:
-        receivers: [routing/traces]
-        processors: [filter/genai-spans, transform/provider-relations, batch]
-        exporters: [otlp]
-      traces/topology:
-        receivers: [routing/traces]
-        processors: [batch]
-        exporters: [topology]
-{% if otel_scrape_opensearch %}
-      metrics/elasticsearch:
-        receivers: [elasticsearch]
-        processors: [memory_limiter, resource/elasticsearch, resource, batch]
-        exporters: [debug, otlp]
-{% endif %}
+      resources: [pods, namespaces, nodes, services, endpoints]
+      verbs: [get, list, watch]
+    - apiGroups: [apps]
+      resources: [replicasets, deployments, statefulsets, daemonsets]
+      verbs: [get, list, watch]
+    - apiGroups: [batch]
+      resources: [jobs, cronjobs]
+      verbs: [get, list, watch]

@@ -39,24 +39,22 @@
         src: "../suse_observability_api_key.txt"
       delegate_to: localhost
       register: suse_observability_api_key_file_contents
+      no_log: true
       when: enable_suse_observability | default(false)
 
     - name: set fact api key
       set_fact:
         api_key:  "{{ suse_observability_api_key_file_contents['content'] | b64decode | trim }}"
-      when: enable_suse_observability | default(false)
-
-    - name: Print suse observability api key
-      debug:
-        msg: "{{ api_key }}"
+      no_log: true
       when: enable_suse_observability | default(false)
 
     - name: Deploy OTEL Collector
       import_role:
         name: opentelemetry-collector
       vars:
+        cluster_name: "{{ 'suse-ai' if suse_ai_cluster is defined else 'local' }}"
         suse_observability_api_key: "{{ api_key }}"
-        otel_endpoint: "{% if suse_observability_cluster is defined %}http://{{ hostvars['localhost']['suse_observability_otel_host'] }}:80{% endif %}"
+        otel_default_endpoint: "{{ 'http://' ~ hostvars['localhost']['suse_observability_otel_host'] ~ ':80' if suse_observability_cluster is defined else '' }}"
       when: enable_suse_observability | default(false)
 
     - name: Deploy SUSE Observability Agent on suse ai cluster
@@ -64,7 +62,7 @@
         name: suse-observability-agent
       vars:
         suse_observability_api_key: "{{ api_key }}"
-        cluster_name: "{{ 'suse-ai' if suse_ai_cluster is defined }}"
+        cluster_name: "{{ 'suse-ai' if suse_ai_cluster is defined else 'local' }}"
         ss_url: "{% if suse_observability_cluster is defined %}https://{{ hostvars['localhost']['suse_observability_host'] }}/receiver/stsAgent{% endif %}"
         suse_observabiltity_host: "{{ hostvars['localhost']['suse_observability_host'] }}"
       when: enable_suse_observability | default(false)
