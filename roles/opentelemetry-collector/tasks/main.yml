@@ -1,12 +1,5 @@
-- name: Validate Collector endpoints
-  ansible.builtin.assert:
-    that:
-      - endpoint is match('^(https?://)?(\[[0-9a-fA-F:.]+\]|[a-zA-Z0-9_.-]+)(:[0-9]+)?/?$')
-      - parsed_url.port is none or 1 <= parsed_url.port <= 65535
-      - not (enable_vllm_deployment | default(false) | bool) or 1 <= otel_vllm_metrics_port | int <= 65535
-    fail_msg: Supply an OTLP host and optional port, with http or https, and a valid vLLM metrics port.
-  vars:
-    parsed_url: "{{ (endpoint if '://' in endpoint else 'https://' ~ endpoint) | urlsplit }}"
+- name: Validate the Collector settings
+  ansible.builtin.include_tasks: validate.yml
 
 - name: Ensure the Collector namespace exists
   ansible.builtin.command:
@@ -15,29 +8,34 @@
   register: otel_namespace_result
   changed_when: "'unchanged' not in otel_namespace_result.stdout"
 
-- name: Check for the Collector API key
+- name: Read the Collector secret
   ansible.builtin.command:
-    argv:
-      - kubectl
-      - get
-      - secret
-      - "{{ otel_secret }}"
-      - --namespace
-      - "{{ otel_namespace }}"
-      - --ignore-not-found
-      - '-o=go-template={% raw %}{{if index .data "API_KEY"}}present{{end}}{% endraw %}'
-  register: otel_api_key_present
+    argv: [kubectl, get, secret, "{{ otel_secret }}", --namespace, "{{ otel_namespace }}", --ignore-not-found, -o, json]
+  register: otel_secret_read
   changed_when: false
+  no_log: true
 
 - name: Require an API key when provisioning the Collector secret
   ansible.builtin.assert:
-    that: suse_observability_api_key | default('') | length > 0
+    that: otel_api_key_action != 'provision' or otel_api_key_supplied | length > 0
     fail_msg: Supply suse_observability_api_key or provision API_KEY in the Collector secret.
-  when: otel_api_key_present.stdout != 'present'
+    quiet: true
 
-- name: Provision the Collector API key when missing
+- name: Report the handling of the Collector API key
+  ansible.builtin.debug:
+    msg: >-
+      {{ {'provision': 'Provisioning the Stack API key.',
+          'rotate': 'Replacing the Stack API key with the supplied key.',
+          'adopt': 'Marking the existing API key, which equals the supplied key, as managed by the Stack.',
+          'keep': 'The API key is current.',
+          'preserve-external': 'Keeping the externally managed API key. Annotate the secret with '
+            ~ otel_api_key_owner_annotation ~ '=stack to let the Stack replace it.'}[otel_api_key_action] }}
+
+- name: Write the Stack API key
   ansible.builtin.command:
-    cmd: kubectl apply --server-side --field-manager=suse-ai-stack-collector -f -
+    cmd: >-
+      kubectl apply --server-side --force-conflicts
+      --field-manager={{ otel_api_key_field_manager | quote }} -f -
     stdin: "{{ collector_secret | to_json }}"
   vars:
     collector_secret:
@@ -46,9 +44,10 @@
       metadata:
         name: "{{ otel_secret }}"
         namespace: "{{ otel_namespace }}"
+        annotations: "{{ {otel_api_key_owner_annotation: 'stack'} }}"
       data:
-        API_KEY: "{{ suse_observability_api_key | mandatory | b64encode }}"
-  when: otel_api_key_present.stdout != 'present'
+        API_KEY: "{{ otel_api_key_supplied | b64encode }}"
+  when: otel_api_key_action in ['provision', 'rotate', 'adopt']
   no_log: true
 
 - name: Set the managed OpenSearch password in the Collector secret
@@ -92,12 +91,26 @@
   register: otel_secret_versions
   changed_when: false
 
-- name: Read the version of the optional CA bundle
-  ansible.builtin.command:
-    cmd: kubectl get configmap {{ otel_ca_configmap | quote }} -n {{ otel_namespace | quote }} -o jsonpath={.metadata.resourceVersion}
+- name: Check the optional CA bundle
   when: otel_ca_configmap | length > 0
-  register: otel_ca_version
-  changed_when: false
+  block:
+    - name: Read the CA bundle
+      ansible.builtin.command:
+        argv: [kubectl, get, configmap, "{{ otel_ca_configmap }}", --namespace, "{{ otel_namespace }}", -o, json]
+      register: otel_ca_read
+      changed_when: false
+
+    - name: Require PEM certificates in the CA bundle
+      ansible.builtin.assert:
+        that: (otel_ca_bundle.data | default({}, true)).values() | select('search', '-----BEGIN CERTIFICATE-----') | list | length > 0
+        fail_msg: ConfigMap {{ otel_ca_configmap }} must contain at least one PEM certificate in its data.
+        quiet: true
+
+    - name: Record the version of the CA bundle
+      ansible.builtin.set_fact:
+        otel_ca_version: {stdout: "{{ otel_ca_bundle.metadata.resourceVersion }}"}
+  vars:
+    otel_ca_bundle: "{{ otel_ca_read.stdout | from_json }}"
 
 - name: Prepare the Collector image pull secret
   when: suse_ai_registry_secret | length > 0

@@ -1,0 +1,68 @@
+- name: Validate the OTLP endpoint syntax
+  ansible.builtin.assert:
+    that:
+      - otel_endpoint_groups is not none
+      - otel_endpoint_port_valid | bool
+    fail_msg: >-
+      otel_endpoint {{ endpoint | string | to_json }} must be http://host[:port], https://host[:port] or host:port,
+      without a path, and any port must be between 1 and 65535.
+    quiet: true
+
+- name: Require an explicit transport for an endpoint without a scheme
+  ansible.builtin.assert:
+    that:
+      - otel_endpoint_scheme | length > 0 or otel_otlp_insecure_explicit | bool
+      - not otel_otlp_insecure_set | bool or otel_otlp_insecure_explicit | bool
+      - otel_endpoint_scheme | length > 0 or otel_endpoint_port | length > 0
+    fail_msg: >-
+      otel_endpoint {{ endpoint | string | to_json }} has no scheme. Earlier Stack releases sent it in plaintext.
+      Write http://{{ otel_endpoint_host }}:PORT to keep plaintext or https://{{ otel_endpoint_host }}:PORT to use TLS,
+      or keep the address with its port and set otel_otlp_insecure to true or false.
+    quiet: true
+
+- name: Reject a transport setting that contradicts the endpoint scheme
+  ansible.builtin.assert:
+    that: >-
+      otel_endpoint_scheme | length == 0 or not otel_otlp_insecure_set | bool
+      or (otel_otlp_insecure_explicit | bool and otel_otlp_insecure | bool == (otel_endpoint_scheme == 'http'))
+    fail_msg: >-
+      otel_otlp_insecure={{ otel_otlp_insecure | default('') | string }} conflicts with the {{ otel_endpoint_scheme }}://
+      scheme of otel_endpoint. Remove otel_otlp_insecure or change the scheme.
+    quiet: true
+
+- name: Validate the vLLM metrics port
+  ansible.builtin.assert:
+    that: >-
+      not (enable_vllm_deployment | default(false) | bool)
+      or (otel_vllm_metrics_port | string is match('^[0-9]{1,5}$') and 1 <= otel_vllm_metrics_port | int <= 65535)
+    fail_msg: otel_vllm_metrics_port must be a port between 1 and 65535.
+    quiet: true
+
+- name: Reject Collector pins that predate the packaged profiles
+  ansible.builtin.assert:
+    that:
+      - otel_collector_image_repository != otel_retired_image_repository
+      - >-
+        otel_collector_image_tag | string is not match('^[0-9]+\.[0-9]+\.[0-9]+$')
+        or otel_collector_image_tag | string is version(otel_validated_image_tag, '>=')
+      - >-
+        otel_collector_helm_version | string is not match('^[0-9]+\.[0-9]+\.[0-9]+$')
+        or otel_collector_helm_version | string is version(otel_validated_chart_version, '>=')
+      - >-
+        otel_collector_helm_repo is not search('opentelemetry-collector-[^/]*\.tgz$')
+        or otel_collector_helm_repo is search('opentelemetry-collector-' ~ (otel_collector_helm_version | string | regex_escape) ~ '\.tgz$')
+    fail_msg: >-
+      The Stack loads the pipelines packaged in {{ otel_collector_image_registry }}/ai/containers/suse/suse-ai-opentelemetry-collector
+      {{ otel_validated_image_tag }} or later with chart {{ otel_validated_chart_version }} or later. Remove inventory pins of
+      otel_collector_image_repository, otel_collector_image_tag and otel_collector_helm_version from earlier releases, and
+      keep the chart archive name and otel_collector_helm_version aligned. Current values: repository
+      {{ otel_collector_image_repository }}, image {{ otel_collector_image_tag }}, chart {{ otel_collector_helm_version }}
+      from {{ otel_collector_helm_repo }}.
+    quiet: true
+
+- name: Report retired Collector settings
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: {{ item }} is no longer used. The packaged Collector configuration derives topology from the telemetry,
+      and the role ignores this setting.
+  loop: "{{ otel_retired_variables | select('in', vars) | list }}"

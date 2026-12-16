@@ -11,12 +11,14 @@ suse_observability_namespace: suse-observability
 endpoint: >-
   {{ otel_endpoint | default(otel_default_endpoint | default(
      'http://suse-observability-otel-collector.' ~ suse_observability_namespace ~ '.svc.cluster.local:4317', true), true) }}
+# otel_otlp_insecure stays undefined. Set true or false for an endpoint without a scheme. With a scheme it must agree.
 otel_cluster_name: "{{ stackstate_cluster_name | default(cluster_name | default('suse-ai' if suse_ai_cluster is defined else 'local', true), true) }}"
 otel_suse_ai_namespace: "{{ suse_private_ai_namespace | default('suse-private-ai') }}"
 otel_collector_image_registry: "{{ suse_ai_registry_server }}"
 otel_collector_image_repository: ai/containers/suse/suse-ai-opentelemetry-collector
 otel_collector_image_tag: 0.165.0
 otel_ca_configmap: ''
+otel_ca_mount_path: /etc/suse-ai/ca
 
 # Empty metrics endpoints select the native Kubernetes discovery profiles.
 otel_scrape_milvus: "{{ enable_milvus | default(true) }}"

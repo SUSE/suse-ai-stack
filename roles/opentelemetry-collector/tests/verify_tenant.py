@@ -13,8 +13,42 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
+# Statuses that a gateway or a restarting tenant returns briefly.
+TRANSIENT_STATUSES = {408, 425, 429, 500, 502, 503, 504}
 
-def tenant_client(url, token_file, ca_file, password_file=None):
+
+class TenantRejected(RuntimeError):
+    """The tenant refused the credentials or the request. Retrying cannot help."""
+
+
+class TenantUnavailable(RuntimeError):
+    """The tenant could not answer now. The check retries until its deadline."""
+
+
+def classify(path, status):
+    if status in (401, 403):
+        return TenantRejected(
+            f"{path} was rejected with HTTP {status}; check the token, password or permissions"
+        )
+    if status in TRANSIENT_STATUSES:
+        return TenantUnavailable(f"{path} returned HTTP {status}")
+    return RuntimeError(f"{path} returned HTTP {status}")
+
+
+def retry_unavailable(action, deadline, interval=5, sleep=None, clock=None):
+    """Run action until it succeeds, retrying only TenantUnavailable before the deadline."""
+    sleep, clock = sleep or time.sleep, clock or time.monotonic
+    while True:
+        try:
+            return action()
+        except TenantUnavailable as error:
+            if clock() + interval >= deadline:
+                raise RuntimeError(f"Tenant still unavailable at the deadline: {error}") from error
+            print(f"Retrying after a transient tenant error: {error}", file=sys.stderr)
+            sleep(interval)
+
+
+def tenant_client(url, token_file, ca_file, password_file=None, deadline=None, connection_factory=None):
     location = urlsplit(url)
     if (
         location.scheme != "https"
@@ -25,15 +59,24 @@ def tenant_client(url, token_file, ca_file, password_file=None):
         or location.fragment
     ):
         raise ValueError("Use the HTTPS base URL of the QA tenant")
-    context = ssl.create_default_context(cafile=ca_file)
+    if connection_factory is None:
+        context = ssl.create_default_context(cafile=ca_file)
+
+        def connection_factory():
+            return http.client.HTTPSConnection(location.hostname, location.port, context=context, timeout=20)
 
     def exchange(method, path, data, headers):
-        with contextlib.closing(
-            http.client.HTTPSConnection(location.hostname, location.port, context=context, timeout=20)
-        ) as connection:
-            connection.request(method, location.path.rstrip("/") + path, data, headers)
-            response = connection.getresponse()
-            return response.status, response.getheaders(), response.read()
+        try:
+            with contextlib.closing(connection_factory()) as connection:
+                connection.request(method, location.path.rstrip("/") + path, data, headers)
+                response = connection.getresponse()
+                return response.status, response.getheaders(), response.read()
+        except ssl.SSLCertVerificationError as error:
+            raise TenantRejected(
+                f"The tenant certificate was not trusted; supply --ca-file ({error})"
+            ) from error
+        except (OSError, http.client.HTTPException) as error:
+            raise TenantUnavailable(f"{path.split('?')[0]} could not be reached: {error}") from error
 
     headers = {"Content-Type": "application/json"}
     if token_file:
@@ -43,15 +86,24 @@ def tenant_client(url, token_file, ca_file, password_file=None):
         headers["X-API-Key"] = token
     else:
         form = urlencode({"username": "admin", "password": password_file.read_text().strip()})
-        status, fields, _ = exchange(
-            "POST", "/loginCallback", form, {"Content-Type": "application/x-www-form-urlencoded"}
-        )
+
+        def login():
+            status, fields, _ = exchange(
+                "POST", "/loginCallback", form, {"Content-Type": "application/x-www-form-urlencoded"}
+            )
+            if status not in (302, 303):
+                raise classify("Tenant password login", status)
+            return status, fields
+
+        status, fields = retry_unavailable(login, deadline or time.monotonic() + 60)
         cookies = http.cookies.SimpleCookie()
         for key, value in fields:
             if key.lower() == "set-cookie":
                 cookies.load(value)
-        if status not in (302, 303) or "pac4jCsrfToken" not in cookies:
-            raise RuntimeError(f"Tenant password login did not open a session (HTTP {status})")
+        if "pac4jCsrfToken" not in cookies:
+            raise TenantRejected(
+                f"Tenant password login did not open a session (HTTP {status}); check the password"
+            )
         headers.update(
             {
                 "Origin": f"https://{location.netloc}",
@@ -64,8 +116,11 @@ def tenant_client(url, token_file, ca_file, password_file=None):
         data = json.dumps(body).encode() if body is not None else None
         status, _, raw = exchange("POST" if data is not None else "GET", "/api/" + path, data, headers)
         if status != 200:
-            raise RuntimeError(f"{path.split('?')[0]} returned HTTP {status}")
-        return json.loads(raw)
+            raise classify(path.split("?")[0], status)
+        try:
+            return json.loads(raw)
+        except ValueError as error:
+            raise TenantUnavailable(f"{path.split('?')[0]} returned a body that is not JSON") from error
 
     return request
 
@@ -162,10 +217,11 @@ def start_probe(context, namespace, name, trace_id, endpoint, image, timeout):
     )
 
 
-def trace_identity(api, trace_id, name, namespace, cluster, pod_uid, node, start):
-    end = int(time.time() * 1000)
+def trace_identity(api, trace_id, name, namespace, cluster, pod_uid, node, start, skew=0):
+    # Widen the window by the tolerated difference between this host's and the tenant's clocks.
+    begin, end = (start - skew) * 1000, int((time.time() + skew) * 1000)
     page = api(
-        f"traces/query?start={start * 1000}&end={end}&page=0&pageSize=20",
+        f"traces/query?start={begin}&end={end}&page=0&pageSize=20",
         {
             "primarySpanFilter": {"attributes": {"service.name": [name], "service.namespace": [namespace]}},
             "secondarySpanFilter": {"attributes": {}},
@@ -192,7 +248,7 @@ def trace_identity(api, trace_id, name, namespace, cluster, pod_uid, node, start
     raise RuntimeError("The stored trace has incorrect application or Kubernetes identity")
 
 
-def gpu_sample(api, trace_id, name, namespace, cluster, node, start):
+def gpu_sample(api, trace_id, name, namespace, cluster, node, start, skew=0, clock=None):
     labels = {
         "UUID": "GPU-" + trace_id,
         "service_name": name,
@@ -202,7 +258,9 @@ def gpu_sample(api, trace_id, name, namespace, cluster, node, start):
     }
     selector = ",".join(k + "=" + json.dumps(v) for k, v in labels.items())
     query = "DCGM_FI_DEV_GPU_UTIL{" + selector + "}"
-    now = int(time.time())
+    # The unique fixture UUID identifies the sample, so the time bounds only reject stale
+    # data. Evaluate at the latest time the tenant clock may show.
+    now = int((clock or time.time)()) + skew
 
     def instant(expression):
         request = {"id": "dcgm", "_type": "instant", "time": str(now), "query": expression}
@@ -214,7 +272,7 @@ def gpu_sample(api, trace_id, name, namespace, cluster, node, start):
         times = instant(f"timestamp({query})")
         if len(times) == 1:
             sample = float(times[0]["value"][1])
-            if start <= sample <= now + 1:
+            if start - skew <= sample <= now + 1:
                 return {"source": "synthetic DCGM", "value": 42, "sampleUnixSeconds": sample, **labels}
     return None
 
@@ -257,6 +315,56 @@ def placement(api, cluster, uid, node):
     return None
 
 
+def poll(checks, deadline, interval=5, sleep=None, clock=None):
+    """Run each check until it returns a result. Transient tenant errors are retried."""
+    sleep, clock = sleep or time.sleep, clock or time.monotonic
+    results, pending, last_error = {}, dict(checks), {}
+    while pending:
+        for signal, check in list(pending.items()):
+            try:
+                observed = check()
+            except TenantUnavailable as error:
+                last_error[signal] = str(error)
+                continue
+            if observed:
+                results[signal] = observed
+                del pending[signal]
+                last_error.pop(signal, None)
+        if not pending:
+            break
+        if clock() + interval >= deadline:
+            details = "; ".join(f"{s}: {last_error[s]}" for s in pending if s in last_error)
+            raise RuntimeError(
+                "Timed out waiting for "
+                + ", ".join(pending)
+                + (f" (last error {details})" if details else "")
+            )
+        sleep(interval)
+    return results
+
+
+def collector_settings(deployment, namespace, name):
+    """Return the image and environment of the Collector container in the Deployment."""
+    containers = deployment["spec"]["template"]["spec"]["containers"]
+    collector = next(
+        (c for c in containers if any("collector-config.yaml" in a for a in c.get("args", []))), None
+    )
+    if collector is None:
+        found = ", ".join(c["name"] for c in containers) or "none"
+        raise RuntimeError(
+            f"Deployment {namespace}/{name} has no container started with collector-config.yaml "
+            f"(containers: {found}). Select the Stack Collector with --collector-namespace and --collector."
+        )
+    settings = {e["name"]: e.get("value") for e in collector.get("env", [])}
+    missing = [k for k in ("K8S_CLUSTER_NAME", "GPU_NAMESPACE") if not settings.get(k)]
+    if missing:
+        raise RuntimeError(
+            f"Container {collector['name']} in {namespace}/{name} does not set {', '.join(missing)}; "
+            "deploy it with the Stack Collector role"
+        )
+    return collector["image"], settings
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--context", required=True, help="kubectl context for the observed QA cluster")
@@ -273,20 +381,36 @@ def main():
         "--image", default="registry.suse.com/bci/python:3.12", help="Python 3 probe image or local mirror"
     )
     parser.add_argument("--timeout", type=int, default=360, help="seconds to wait for tenant data")
+    parser.add_argument(
+        "--clock-skew",
+        type=int,
+        default=120,
+        help="tolerated seconds between this host's and the tenant's clocks",
+    )
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
+    if args.clock_skew < 0:
+        parser.error("--clock-skew must not be negative")
 
-    api = tenant_client(args.tenant, args.service_token_file, args.ca_file, args.password_file)
-    deployment = json.loads(
-        kubectl(args.context, "-n", args.collector_namespace, "get", "deploy", args.collector, "-o", "json")
+    api = tenant_client(
+        args.tenant,
+        args.service_token_file,
+        args.ca_file,
+        args.password_file,
+        time.monotonic() + args.timeout,
     )
-    collector = next(
-        c
-        for c in deployment["spec"]["template"]["spec"]["containers"]
-        if any("collector-config.yaml" in a for a in c.get("args", []))
-    )
-    settings = {e["name"]: e.get("value") for e in collector["env"]}
+    try:
+        deployment = json.loads(
+            kubectl(
+                args.context, "-n", args.collector_namespace, "get", "deploy", args.collector, "-o", "json"
+            )
+        )
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(
+            f"Cannot read Deployment {args.collector_namespace}/{args.collector} in context {args.context}"
+        ) from error
+    image, settings = collector_settings(deployment, args.collector_namespace, args.collector)
     cluster, namespace = settings["K8S_CLUSTER_NAME"], settings["GPU_NAMESPACE"]
     kubectl(args.context, "get", "namespace", namespace, "-o", "name")
     endpoint = f"http://{args.collector}.{args.collector_namespace}.svc:4318/v1/traces"
@@ -294,7 +418,7 @@ def main():
     name = "qa-dcgm-exporter-" + trace_id[:12]
     started = int(time.time())
     result = {
-        "collectorImage": collector["image"],
+        "collectorImage": image,
         "cluster": cluster,
         "namespace": namespace,
         "service": name,
@@ -304,22 +428,15 @@ def main():
         pod = start_probe(args.context, namespace, name, trace_id, endpoint, args.image, args.timeout)
         uid, node = pod["metadata"]["uid"], pod["spec"]["nodeName"]
         result.update(pod=pod["metadata"]["name"], podUid=uid, node=node)
+        skew = args.clock_skew
         checks = {
-            "trace": lambda: trace_identity(api, trace_id, name, namespace, cluster, uid, node, started),
-            "gpu": lambda: gpu_sample(api, trace_id, name, namespace, cluster, node, started),
+            "trace": lambda: trace_identity(
+                api, trace_id, name, namespace, cluster, uid, node, started, skew
+            ),
+            "gpu": lambda: gpu_sample(api, trace_id, name, namespace, cluster, node, started, skew),
             "placement": lambda: placement(api, cluster, uid, node),
         }
-        deadline = time.monotonic() + args.timeout
-        while time.monotonic() < deadline and checks:
-            for signal, check in list(checks.items()):
-                observed = check()
-                if observed:
-                    result[signal] = observed
-                    del checks[signal]
-            if checks:
-                time.sleep(5)
-        if checks:
-            raise RuntimeError("Timed out waiting for " + ", ".join(checks))
+        result.update(poll(checks, time.monotonic() + args.timeout))
     finally:
         selector = "suse.com/collector-test=" + trace_id
         kubectl(

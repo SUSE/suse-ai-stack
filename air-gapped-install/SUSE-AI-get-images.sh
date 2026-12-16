@@ -24,7 +24,9 @@ EOF
 
 CHARTS_FILE="charts.txt"
 helm_chart_archive=""
+# Match roles/opentelemetry-collector/defaults/main.yml. Its tests/values.yml checks both values.
 collector_image="registry.suse.com/ai/containers/suse/suse-ai-opentelemetry-collector:0.165.0"
+collector_chart="opentelemetry-collector-0.178.3.tgz"
 
 function getCharts() {
   mkdir -p "charts"
@@ -105,7 +107,7 @@ function listImages() {
     [ -f "$chart" ] || continue
 
     # The Stack selects the SUSE distribution through its Helm values.
-    if [[ "$chart" == opentelemetry-collector-0.178.3.tgz ]]; then
+    if [[ "$chart" == "$collector_chart" ]]; then
       unique_images_map["$collector_image"]=1
     fi
 

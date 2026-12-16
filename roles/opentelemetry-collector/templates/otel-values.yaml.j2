@@ -1,7 +1,5 @@
 {% set vllm_enabled = enable_vllm_deployment | default(false) | bool %}
 {% set custom_vllm = vllm_enabled and (otel_vllm_release_name != 'vllm' or otel_vllm_namespace != otel_suse_ai_namespace) %}
-{% set url = (endpoint if '://' in endpoint else 'https://' ~ endpoint) | urlsplit %}
-{% set authority = url.netloc if url.port else url.netloc ~ (':443' if url.scheme == 'https' else ':80') %}
 global:
   imagePullSecrets: {{ ([suse_ai_registry_secret] if suse_ai_registry_secret else []) | to_json }}
 mode: deployment
@@ -37,10 +35,10 @@ extraVolumes:
   - name: ca-bundle
     configMap:
       name: {{ otel_ca_configmap | to_json }}
+# A dedicated directory adds the private CA to the image's public roots.
 extraVolumeMounts:
   - name: ca-bundle
-    mountPath: /etc/ssl/certs/ca-certificates.crt
-    subPath: ca-certificates.crt
+    mountPath: {{ otel_ca_mount_path | to_json }}
     readOnly: true
 {% endif %}
 extraEnvs:
@@ -56,9 +54,17 @@ extraEnvs:
   - name: GPU_NAMESPACE
     value: {{ otel_gpu_operator_namespace | to_json }}
   - name: OTLP_ENDPOINT
-    value: {{ authority | to_json }}
+    value: {{ otel_otlp_authority | to_json }}
   - name: OTLP_INSECURE
-    value: {{ ((otel_otlp_insecure | default(url.scheme == 'http') | bool) | ternary('true', 'false')) | to_json }}
+{% if otel_otlp_plaintext is none %}
+    value: {{ otel_otlp_transport_unresolved | mandatory('Set an http:// or https:// scheme in otel_endpoint or set otel_otlp_insecure.') }}
+{% else %}
+    value: {{ (otel_otlp_plaintext | bool) | ternary('true', 'false') | to_json }}
+{% endif %}
+{% if otel_ca_configmap %}
+  - name: SSL_CERT_DIR
+    value: {{ ('/etc/ssl/certs:' ~ otel_ca_mount_path) | to_json }}
+{% endif %}
   # Kubernetes Service ports start at 1. Port 0 leaves the bundled vLLM job without targets.
   - name: VLLM_METRICS_PORT
     value: {{ (otel_vllm_metrics_port if vllm_enabled and not custom_vllm else 0) | string | to_json }}

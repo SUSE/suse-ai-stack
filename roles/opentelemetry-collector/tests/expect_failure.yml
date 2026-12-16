@@ -1,0 +1,19 @@
+# Run the role validation and require it to fail with expected_message.
+- name: Run the validation expecting a rejection
+  block:
+    - name: Validate
+      ansible.builtin.include_tasks: ../tasks/validate.yml
+
+    - name: Record an unexpected acceptance
+      ansible.builtin.set_fact:
+        otel_validation_error: ''
+  rescue:
+    - name: Record the rejection
+      ansible.builtin.set_fact:
+        otel_validation_error: "{{ ansible_failed_result.msg | default('') }}"
+
+- name: Require the expected rejection
+  ansible.builtin.assert:
+    that: expected_message in otel_validation_error
+    fail_msg: "Expected a rejection containing {{ expected_message | to_json }}, got {{ otel_validation_error | to_json }}"
+    quiet: true
