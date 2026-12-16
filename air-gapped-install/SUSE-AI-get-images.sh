@@ -98,6 +98,7 @@ function listImages() {
   
   # Use a global associative array to prevent duplicates across ALL charts
   local -A unique_images_map
+  local -a render_args
 
   for chart in *; do
     # Prevent '*' from expanding literally if the directory is empty
@@ -105,9 +106,16 @@ function listImages() {
 
     echo -e "${GREEN}Evaluating ${chart} via helm template...${NO_COLOR}"
 
-    # helm template works directly on .tgz files (no need to unpack)
-    # 2>/dev/null suppresses warnings from missing values/custom resources
-    image_list=$(helm template dummy "$chart" --set global.demoMode=true 2>/dev/null | awk '
+    render_args=(--set global.demoMode=true)
+    if [[ "$chart" == suse-ai-observability-extension-*.tgz ]]; then
+      # Provide the inputs required by the setup hooks for an offline render.
+      render_args+=(
+        --set-string serverUrl=https://observability.invalid
+        --set-string existingSecret=image-discovery
+        --set-string 'kubernetesClusters[0]=image-discovery'
+      )
+    fi
+    image_list=$(helm template dummy "$chart" "${render_args[@]}" 2>/dev/null | awk '
       # Match standard Kubernetes image declarations
       /^[[:space:]]*-?[[:space:]]*image:[[:space:]]*/ {
           img = $0
@@ -121,6 +129,11 @@ function listImages() {
               print img
           }
       }')
+
+    if [[ "$chart" == suse-ai-observability-extension-*.tgz && -z "$image_list" ]]; then
+      echo "Could not identify the extension setup image in $chart" >&2
+      exit 1
+    fi
 
     while read -r clean_img; do
       if [[ -n "$clean_img" ]]; then
