@@ -93,7 +93,7 @@
 
         # RKE2
         rke2:
-          version:  {{ suse_ai_cluster.version  | default('v1.34.4+rke2r1') }}
+          version:  {{ suse_ai_cluster.version  | default('v1.37.3+rke2r1') }}
           token: {{ suse_ai_cluster.token | default('suse-ai-rke2token') }}
           lb_address: "{{ hostvars['localhost']['suse_ai_kubeapi_fqdn'] }}"
 

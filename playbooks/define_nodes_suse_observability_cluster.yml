@@ -76,7 +76,7 @@
 
         # RKE2
         rke2:
-          version:  {{ suse_observability_cluster.version | default('v1.34.4+rke2r1') }}
+          version:  {{ suse_observability_cluster.version | default('v1.37.3+rke2r1') }}
           token: {{ suse_observability_cluster.token | default('suse-observability-rke2token') }}
           lb_address: "{{ hostvars['localhost']['suse_observability_kubeapi_fqdn'] }}"
 

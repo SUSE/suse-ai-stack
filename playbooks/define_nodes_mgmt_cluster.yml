@@ -149,7 +149,7 @@
 
         # RKE2
         rke2:
-          version:  {{ cluster.version | default('v1.34.4+rke2r1') }}
+          version:  {{ cluster.version | default('v1.37.3+rke2r1') }}
           token: {{ cluster.token | default('mgmt-rke2token') }}
           lb_address: "{{ hostvars['localhost']['kubeapi_fqdn'] }}"
 
