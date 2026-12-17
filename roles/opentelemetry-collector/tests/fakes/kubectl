@@ -78,6 +78,8 @@ elif verb == "get":
         print(f'Error from server (NotFound): {args[1]}s "{args[2]}" not found', file=sys.stderr)
         sys.exit(1)
     if output == "json":
+        if "--show-managed-fields" not in args:
+            obj["metadata"].pop("managedFields", None)
         print(json.dumps(obj))
     elif output == "name":
         print(f"{args[1]}/{args[2]}")

@@ -17,3 +17,19 @@
     that: expected_message in otel_validation_error
     fail_msg: "Expected a rejection containing {{ expected_message | to_json }}, got {{ otel_validation_error | to_json }}"
     quiet: true
+
+- name: Reject the same endpoint when rendering without the validation tasks
+  when: item.endpoint is defined
+  block:
+    - name: Render the values directly
+      ansible.builtin.set_fact:
+        unexpected_values: "{{ lookup('template', playbook_dir ~ '/../templates/otel-values.yaml.j2') }}"
+
+    - name: Fail if the template accepted the endpoint
+      ansible.builtin.fail:
+        msg: The template accepted an invalid OTLP endpoint.
+  rescue:
+    - name: Check the template rejection
+      ansible.builtin.assert:
+        that: expected_message in ansible_failed_result.msg
+        quiet: true

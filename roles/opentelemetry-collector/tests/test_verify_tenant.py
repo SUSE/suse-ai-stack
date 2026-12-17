@@ -1,7 +1,11 @@
 """Local tests for verify_tenant.py. Run: python3 -m unittest discover -s roles/opentelemetry-collector/tests"""
 
+import io
 import ssl
+import subprocess
 import unittest
+from contextlib import redirect_stderr
+from unittest.mock import patch
 
 import verify_tenant as vt
 
@@ -180,6 +184,38 @@ class GpuSampleClock(unittest.TestCase):
             skew,
             clock=lambda: local,
         )
+
+
+class ProbeCleanup(unittest.TestCase):
+    def test_cleanup_preserves_the_original_error(self):
+        for error in (
+            subprocess.CalledProcessError(1, "kubectl"),
+            subprocess.TimeoutExpired("kubectl", 60),
+            FileNotFoundError("kubectl"),
+        ):
+            with self.subTest(error=error), patch.object(vt, "kubectl", side_effect=error):
+                stderr = io.StringIO()
+                rejected = self.assertRaisesRegex(vt.TenantRejected, "HTTP 401")
+                with redirect_stderr(stderr), rejected, vt.probe_cleanup("qa", "gpu", "abc"):
+                    raise vt.TenantRejected("HTTP 401")
+                self.assertIn("gpu (suse.com/collector-test=abc)", stderr.getvalue())
+                self.assertIn(str(error), stderr.getvalue())
+
+    @patch.object(vt, "kubectl", side_effect=subprocess.CalledProcessError(1, "kubectl"))
+    def test_cleanup_alone_fails_the_check(self, kubectl):
+        with self.assertRaises(subprocess.CalledProcessError), vt.probe_cleanup("qa", "gpu", "abc"):
+            pass
+        kubectl.assert_called_once()
+
+    def test_success_deletes_only_this_probe(self):
+        with patch.object(vt, "kubectl") as kubectl:
+            with vt.probe_cleanup("qa", "gpu", "abc"):
+                kubectl.assert_not_called()
+            kubectl.assert_called_once()
+            args = kubectl.call_args[0]
+            self.assertEqual(
+                args[:7], ("qa", "-n", "gpu", "delete", "service,job", "-l", "suse.com/collector-test=abc")
+            )
 
 
 class CollectorSelection(unittest.TestCase):

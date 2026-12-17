@@ -27,7 +27,7 @@
         quiet: true
       vars:
         endpoint: "{{ item.endpoint }}"
-        otel_otlp_insecure: "{{ item.otlp_insecure | default(none) }}"
+        otel_otlp_insecure: "{{ item.otlp_insecure | default('') }}"
       loop:
         - {endpoint: 'http://collector.svc:4317', authority: 'collector.svc:4317', insecure: 'true'}
         - {endpoint: 'https://backend.example', authority: 'backend.example:443', insecure: 'false'}
@@ -89,12 +89,14 @@
         - {endpoint: 'collector.svc:4317', message: 'Earlier Stack releases sent it in plaintext'}
         - {endpoint: 'collector.svc', otlp_insecure: true, message: 'has no scheme'}
         - {endpoint: 'collector.svc:4317', otlp_insecure: 'maybe', message: 'has no scheme'}
+        - {endpoint: 'https://collector.svc:4317', otlp_insecure: 'maybe', message: 'Set otel_otlp_insecure'}
         - {endpoint: 'https://backend.example:4317', otlp_insecure: true, message: 'conflicts with the https://'}
         - {endpoint: 'http://collector.svc:4317', otlp_insecure: false, message: 'conflicts with the http://'}
         - {endpoint: 'http://collector.svc:0', message: 'between 1 and 65535'}
         - {endpoint: 'https://backend.example:65536', message: 'between 1 and 65535'}
         - {endpoint: 'collector.svc:99999999', otlp_insecure: false, message: 'between 1 and 65535'}
-        - {endpoint: 'grpc://collector.svc:4317', message: 'between 1 and 65535'}
+        - {endpoint: 'collector.svc:99999999', message: 'between 1 and 65535'}
+        - {endpoint: 'grpc://collector.svc:4317', message: 'must be http://host'}
         - {endpoint: 'https://backend.example/otlp', message: 'without a path'}
         - {endpoint: 'https://user@backend.example', message: 'without a path'}
         - {vllm_port: 0, message: 'otel_vllm_metrics_port'}
@@ -120,10 +122,13 @@
         script: "{{ lookup('file', playbook_dir ~ '/../../../air-gapped-install/SUSE-AI-get-images.sh') }}"
         charts: "{{ lookup('file', playbook_dir ~ '/../../../air-gapped-install/charts.txt') }}"
 
-    - name: Report retired topology settings
-      ansible.builtin.include_tasks: ../tasks/validate.yml
+    - name: Treat a null transport override as unset
+      ansible.builtin.assert:
+        that: env.OTLP_INSECURE == 'false'
+        quiet: true
       vars:
-        otel_topology_ep: http://router:8080
+        endpoint: https://collector.svc:4317
+        otel_otlp_insecure: null
 
     - name: Check dedicated-cluster identity and custom vLLM discovery
       ansible.builtin.assert:
@@ -263,8 +268,24 @@
         - {case: annotated rotated, secret: {metadata: {annotations: {suse.com/collector-api-key: stack}}, data: {API_KEY: b2xk}}, supplied: stack-key, action: rotate}
         - {case: earlier role revision, secret: {metadata: {managedFields: [{manager: suse-ai-stack-collector, fieldsV1: {'f:data': {'f:API_KEY': {}}}}]}, data: {API_KEY: b2xk}}, supplied: stack-key, action: rotate}
         - {case: other manager field, secret: {metadata: {managedFields: [{manager: suse-ai-stack-collector, fieldsV1: {'f:data': {'f:ELASTICSEARCH_PASSWORD': {}}}}]}, data: {API_KEY: b2xk}}, supplied: stack-key, action: preserve-external}
+        - case: unrelated field named API_KEY
+          secret:
+            metadata:
+              managedFields: [{manager: suse-ai-stack-collector, fieldsV1: {'f:metadata': {'f:annotations': {'f:API_KEY': {}}}}}]
+            data: {API_KEY: b2xk}
+          supplied: stack-key
+          action: preserve-external
+        - case: explicit external owner overrides old managed fields
+          secret:
+            metadata:
+              annotations: {suse.com/collector-api-key: external}
+              managedFields: [{manager: suse-ai-stack-collector, fieldsV1: {'f:data': {'f:API_KEY': {}}}}]
+            data: {API_KEY: b2xk}
+          supplied: stack-key
+          action: preserve-external
         - {case: external, secret: {metadata: {managedFields: [{manager: kubectl-create}]}, data: {API_KEY: ZXh0ZXJuYWw=}}, supplied: stack-key, action: preserve-external}
         - {case: foreign annotation, secret: {metadata: {annotations: {suse.com/collector-api-key: external}}, data: {API_KEY: ZXh0ZXJuYWw=}}, supplied: stack-key, action: preserve-external}
+        - {case: matching key with external owner, secret: {metadata: {annotations: {suse.com/collector-api-key: external}}, data: {API_KEY: c3RhY2sta2V5}}, supplied: stack-key, action: keep}
         - {case: earlier release, secret: {metadata: {managedFields: [{manager: kubectl-create}]}, data: {API_KEY: c3RhY2sta2V5}}, supplied: stack-key, action: adopt}
         - {case: no supplied key, secret: {data: {API_KEY: ZXh0ZXJuYWw=}}, supplied: '', action: keep}
 

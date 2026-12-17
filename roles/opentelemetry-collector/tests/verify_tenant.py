@@ -137,6 +137,34 @@ def kubectl(context, *args, manifest=None):
     return result.stdout
 
 
+@contextlib.contextmanager
+def probe_cleanup(context, namespace, trace_id):
+    """Always delete the probe, preserving any error from startup or verification."""
+    selector = "suse.com/collector-test=" + trace_id
+    completed = False
+    try:
+        yield
+        completed = True
+    finally:
+        try:
+            kubectl(
+                context,
+                "-n",
+                namespace,
+                "delete",
+                "service,job",
+                "-l",
+                selector,
+                "--cascade=foreground",
+                "--ignore-not-found",
+                "--timeout=60s",
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            if completed:
+                raise
+            print(f"Could not clean up the probe in {namespace} ({selector}): {error}", file=sys.stderr)
+
+
 def start_probe(context, namespace, name, trace_id, endpoint, image, timeout):
     label = {"suse.com/collector-test": trace_id}
     meta = {"name": name, "namespace": namespace, "labels": label}
@@ -366,6 +394,8 @@ def collector_settings(deployment, namespace, name):
 
 
 def main():
+    if not hasattr(ssl, "SSLCertVerificationError"):
+        raise SystemExit("verify_tenant.py requires Python 3.7 or later")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--context", required=True, help="kubectl context for the observed QA cluster")
     parser.add_argument("--tenant", required=True, help="SUSE Observability HTTPS base URL")
@@ -424,7 +454,7 @@ def main():
         "service": name,
     }
     print(f"Checking {args.context}, cluster {cluster}, probe {namespace}/{name}", file=sys.stderr)
-    try:
+    with probe_cleanup(args.context, namespace, trace_id):
         pod = start_probe(args.context, namespace, name, trace_id, endpoint, args.image, args.timeout)
         uid, node = pod["metadata"]["uid"], pod["spec"]["nodeName"]
         result.update(pod=pod["metadata"]["name"], podUid=uid, node=node)
@@ -437,20 +467,6 @@ def main():
             "placement": lambda: placement(api, cluster, uid, node),
         }
         result.update(poll(checks, time.monotonic() + args.timeout))
-    finally:
-        selector = "suse.com/collector-test=" + trace_id
-        kubectl(
-            args.context,
-            "-n",
-            namespace,
-            "delete",
-            "service,job",
-            "-l",
-            selector,
-            "--cascade=foreground",
-            "--ignore-not-found",
-            "--timeout=60s",
-        )
     print(json.dumps(result, indent=2))
 
 

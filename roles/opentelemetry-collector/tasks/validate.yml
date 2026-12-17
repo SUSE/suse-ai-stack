@@ -1,33 +1,7 @@
-- name: Validate the OTLP endpoint syntax
+- name: Validate the OTLP endpoint and transport
   ansible.builtin.assert:
-    that:
-      - otel_endpoint_groups is not none
-      - otel_endpoint_port_valid | bool
-    fail_msg: >-
-      otel_endpoint {{ endpoint | string | to_json }} must be http://host[:port], https://host[:port] or host:port,
-      without a path, and any port must be between 1 and 65535.
-    quiet: true
-
-- name: Require an explicit transport for an endpoint without a scheme
-  ansible.builtin.assert:
-    that:
-      - otel_endpoint_scheme | length > 0 or otel_otlp_insecure_explicit | bool
-      - not otel_otlp_insecure_set | bool or otel_otlp_insecure_explicit | bool
-      - otel_endpoint_scheme | length > 0 or otel_endpoint_port | length > 0
-    fail_msg: >-
-      otel_endpoint {{ endpoint | string | to_json }} has no scheme. Earlier Stack releases sent it in plaintext.
-      Write http://{{ otel_endpoint_host }}:PORT to keep plaintext or https://{{ otel_endpoint_host }}:PORT to use TLS,
-      or keep the address with its port and set otel_otlp_insecure to true or false.
-    quiet: true
-
-- name: Reject a transport setting that contradicts the endpoint scheme
-  ansible.builtin.assert:
-    that: >-
-      otel_endpoint_scheme | length == 0 or not otel_otlp_insecure_set | bool
-      or (otel_otlp_insecure_explicit | bool and otel_otlp_insecure | bool == (otel_endpoint_scheme == 'http'))
-    fail_msg: >-
-      otel_otlp_insecure={{ otel_otlp_insecure | default('') | string }} conflicts with the {{ otel_endpoint_scheme }}://
-      scheme of otel_endpoint. Remove otel_otlp_insecure or change the scheme.
+    that: otel_endpoint_error == ''
+    fail_msg: "{{ otel_endpoint_error }}"
     quiet: true
 
 - name: Validate the vLLM metrics port
@@ -59,10 +33,3 @@
       {{ otel_collector_image_repository }}, image {{ otel_collector_image_tag }}, chart {{ otel_collector_helm_version }}
       from {{ otel_collector_helm_repo }}.
     quiet: true
-
-- name: Report retired Collector settings
-  ansible.builtin.debug:
-    msg: >-
-      WARNING: {{ item }} is no longer used. The packaged Collector configuration derives topology from the telemetry,
-      and the role ignores this setting.
-  loop: "{{ otel_retired_variables | select('in', vars) | list }}"

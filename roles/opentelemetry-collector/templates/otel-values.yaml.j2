@@ -53,12 +53,12 @@ extraEnvs:
     value: {{ otel_suse_ai_namespace | to_json }}
   - name: GPU_NAMESPACE
     value: {{ otel_gpu_operator_namespace | to_json }}
+{% if otel_endpoint_error %}
+{{ undef(otel_endpoint_error) }}
+{% else %}
   - name: OTLP_ENDPOINT
     value: {{ otel_otlp_authority | to_json }}
   - name: OTLP_INSECURE
-{% if otel_otlp_plaintext is none %}
-    value: {{ otel_otlp_transport_unresolved | mandatory('Set an http:// or https:// scheme in otel_endpoint or set otel_otlp_insecure.') }}
-{% else %}
     value: {{ (otel_otlp_plaintext | bool) | ternary('true', 'false') | to_json }}
 {% endif %}
 {% if otel_ca_configmap %}

@@ -40,11 +40,13 @@
         content: "{{ {'objects': {'secret/observability/suse-ai-registry': registry_secret}, 'version': 100, 'writes': []} | to_json }}"
         mode: '0600'
 
-    - name: Provision the Stack key
+    - name: Provision the Stack key and report retired topology settings
       ansible.builtin.include_role:
         name: "{{ playbook_dir | dirname }}"
       vars:
         suse_observability_api_key: stack-key-1
+        otel_topology_ep: http://router:8080
+        otel_topology_endpoint: http://router:8080
 
     - name: Check the provisioned secret
       ansible.builtin.assert:
@@ -111,6 +113,28 @@
         that:
           - state.writes | length == before_rerun.writes | length + 1
           - releases[3] == releases[2]
+        quiet: true
+
+    - name: Remove the annotation to simulate the earlier server-side apply revision
+      ansible.builtin.copy:
+        dest: "{{ state_file }}"
+        content: "{{ state | combine({'objects': state.objects | combine({secret_key: earlier_secret})}) | to_json }}"
+        mode: '0600'
+      vars:
+        earlier_secret: "{{ secret | combine({'metadata': secret.metadata | combine({'annotations': {}})}) }}"
+
+    - name: Rotate the key owned only through managed fields
+      ansible.builtin.include_role:
+        name: "{{ playbook_dir | dirname }}"
+      vars:
+        suse_observability_api_key: stack-key-3
+
+    - name: Check the previous revision's key was rotated and annotated
+      ansible.builtin.assert:
+        that:
+          - secret.data.API_KEY == 'stack-key-3' | b64encode
+          - secret.metadata.annotations['suse.com/collector-api-key'] == 'stack'
+          - secret.data.unrelated == 'b3RoZXI='
         quiet: true
 
     - name: Replace the secret with an externally managed key

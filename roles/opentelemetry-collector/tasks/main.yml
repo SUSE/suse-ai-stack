@@ -1,6 +1,13 @@
 - name: Validate the Collector settings
   ansible.builtin.include_tasks: validate.yml
 
+- name: Report retired Collector settings
+  otel_warn:
+    msg: >-
+      {{ item }} is no longer used. Remove it from the inventory.
+      The packaged Collector configuration derives topology from the telemetry.
+  loop: "{{ query('ansible.builtin.varnames', '^otel_topology_(ep|endpoint)$') }}"
+
 - name: Ensure the Collector namespace exists
   ansible.builtin.command:
     cmd: kubectl apply -f -
@@ -10,7 +17,7 @@
 
 - name: Read the Collector secret
   ansible.builtin.command:
-    argv: [kubectl, get, secret, "{{ otel_secret }}", --namespace, "{{ otel_namespace }}", --ignore-not-found, -o, json]
+    argv: [kubectl, get, secret, "{{ otel_secret }}", --namespace, "{{ otel_namespace }}", --ignore-not-found, --show-managed-fields, -o, json]
   register: otel_secret_read
   changed_when: false
   no_log: true
@@ -27,9 +34,16 @@
       {{ {'provision': 'Provisioning the Stack API key.',
           'rotate': 'Replacing the Stack API key with the supplied key.',
           'adopt': 'Marking the existing API key, which equals the supplied key, as managed by the Stack.',
-          'keep': 'The API key is current.',
-          'preserve-external': 'Keeping the externally managed API key. Annotate the secret with '
-            ~ otel_api_key_owner_annotation ~ '=stack to let the Stack replace it.'}[otel_api_key_action] }}
+          'keep': 'Keeping the current API key.'}[otel_api_key_action] }}
+  when: otel_api_key_action != 'preserve-external'
+
+- name: Warn when the external API key differs from the supplied key
+  otel_warn:
+    msg: >-
+      Keeping the externally managed API key in Secret {{ otel_namespace }}/{{ otel_secret }}.
+      It differs from the supplied Stack key. If the tenant rejects it (HTTP 401), update the external key
+      or annotate the Secret with {{ otel_api_key_owner_annotation }}=stack to let the Stack replace it.
+  when: otel_api_key_action == 'preserve-external'
 
 - name: Write the Stack API key
   ansible.builtin.command:
