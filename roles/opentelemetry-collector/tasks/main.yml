@@ -1,52 +1,192 @@
-- name: Create secret for OpenTelemetry
-  shell: |
-    SECRET_NAME={{ otel_secret }}
-    kubectl create namespace {{ otel_namespace }}
-    if ! kubectl get secrets -n {{ otel_namespace }} -o json | jq -r ".items[].metadata.name" | grep $SECRET_NAME;then
-      kubectl create secret generic {{ otel_secret }} --from-literal=API_KEY='{{ suse_observability_api_key }}' -n {{ otel_namespace }}
-    fi
+- name: Validate the Collector settings
+  ansible.builtin.include_tasks: validate.yml
 
-- name: Check if SUSE AI registry secret exists in OTEL Namespace
-  command: kubectl get secret "{{ suse_ai_registry_secret }}" -n "{{ otel_namespace }}" --ignore-not-found
-  register: secret_check_otel
+- name: Report retired Collector settings
+  otel_warn:
+    msg: >-
+      {{ item }} is no longer used. Remove it from the inventory.
+      The packaged Collector configuration derives topology from the telemetry.
+  loop: "{{ query('ansible.builtin.varnames', '^otel_topology_(ep|endpoint)$') }}"
+
+- name: Ensure the Collector namespace exists
+  ansible.builtin.command:
+    cmd: kubectl apply -f -
+    stdin: "{{ {'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': {'name': otel_namespace}} | to_json }}"
+  register: otel_namespace_result
+  changed_when: "'unchanged' not in otel_namespace_result.stdout"
+
+- name: Read the Collector secret
+  ansible.builtin.command:
+    argv: [kubectl, get, secret, "{{ otel_secret }}", --namespace, "{{ otel_namespace }}", --ignore-not-found, --show-managed-fields, -o, json]
+  register: otel_secret_read
+  changed_when: false
+  no_log: true
+
+- name: Require an API key when provisioning the Collector secret
+  ansible.builtin.assert:
+    that: otel_api_key_action != 'provision' or otel_api_key_supplied | length > 0
+    fail_msg: Supply suse_observability_api_key or provision API_KEY in the Collector secret.
+    quiet: true
+
+- name: Report the handling of the Collector API key
+  ansible.builtin.debug:
+    msg: >-
+      {{ {'provision': 'Provisioning the Stack API key.',
+          'rotate': 'Replacing the Stack API key with the supplied key.',
+          'adopt': 'Marking the existing API key, which equals the supplied key, as managed by the Stack.',
+          'keep': 'Keeping the current API key.'}[otel_api_key_action] }}
+  when: otel_api_key_action != 'preserve-external'
+
+- name: Warn when the external API key differs from the supplied key
+  otel_warn:
+    msg: >-
+      Keeping the externally managed API key in Secret {{ otel_namespace }}/{{ otel_secret }}.
+      It differs from the supplied Stack key. If the tenant rejects it (HTTP 401), update the external key
+      or annotate the Secret with {{ otel_api_key_owner_annotation }}=stack to let the Stack replace it.
+  when: otel_api_key_action == 'preserve-external'
+
+- name: Write the Stack API key
+  ansible.builtin.command:
+    cmd: >-
+      kubectl apply --server-side --force-conflicts
+      --field-manager={{ otel_api_key_field_manager | quote }} -f -
+    stdin: "{{ collector_secret | to_json }}"
+  vars:
+    collector_secret:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: "{{ otel_secret }}"
+        namespace: "{{ otel_namespace }}"
+        annotations: "{{ {otel_api_key_owner_annotation: 'stack'} }}"
+      data:
+        API_KEY: "{{ otel_api_key_supplied | b64encode }}"
+  when: otel_api_key_action in ['provision', 'rotate', 'adopt']
+  no_log: true
+
+- name: Set the managed OpenSearch password in the Collector secret
+  ansible.builtin.command:
+    cmd: kubectl patch secret {{ otel_secret | quote }} -n {{ otel_namespace | quote }} --type merge --patch-file /dev/stdin
+    stdin: "{{ {'data': {otel_opensearch_secret_key: otel_opensearch_password | b64encode}} | to_json }}"
+  register: otel_password_patch
+  changed_when: "'(no change)' not in otel_password_patch.stdout"
+  when:
+    - otel_scrape_opensearch | bool
+    - not otel_opensearch_existing_secret
+    - otel_opensearch_password | length > 0
+  no_log: true
+
+- name: Check the password key in the supplied OpenSearch secret
+  when: otel_scrape_opensearch | bool and (otel_opensearch_existing_secret | length > 0 or not otel_opensearch_password)
+  block:
+    - name: List key names in the OpenSearch secret
+      ansible.builtin.command:
+        expand_argument_vars: false
+        argv:
+          - kubectl
+          - get
+          - secret
+          - "{{ otel_opensearch_existing_secret or otel_secret }}"
+          - --namespace
+          - "{{ otel_namespace }}"
+          - '-o=go-template={% raw %}{{range $key, $_ := .data}}{{println $key}}{{end}}{% endraw %}'
+      register: otel_search_keys
+      changed_when: false
+
+    - name: Require the configured OpenSearch password key
+      ansible.builtin.assert:
+        that: otel_opensearch_secret_key in otel_search_keys.stdout_lines
+        fail_msg: Provide the OpenSearch password or a secret containing the configured key.
+
+- name: Read the versions of the secrets used by the Collector pods
+  ansible.builtin.command:
+    cmd: kubectl get secret {{ item | quote }} -n {{ otel_namespace | quote }} -o jsonpath={.metadata.resourceVersion}
+  loop: "{{ ([otel_secret] + ([otel_opensearch_existing_secret] if otel_scrape_opensearch | bool and otel_opensearch_existing_secret else [])) | unique }}"
+  register: otel_secret_versions
   changed_when: false
 
-- name: Create SUSE AI registry secret for OTEL Namespace
-  command: >
-    kubectl create secret docker-registry "{{ suse_ai_registry_secret }}"
-    --docker-server={{ suse_ai_registry_server }}
-    --docker-username={{ suse_ai_registry_username }}
-    --docker-password="{{ suse_ai_registration_code }}"
-    -n "{{ otel_namespace }}"
-  when: "suse_ai_registry_secret not in secret_check_otel.stdout"
+- name: Check the optional CA bundle
+  when: otel_ca_configmap | length > 0
+  block:
+    - name: Read the CA bundle
+      ansible.builtin.command:
+        argv: [kubectl, get, configmap, "{{ otel_ca_configmap }}", --namespace, "{{ otel_namespace }}", -o, json]
+      register: otel_ca_read
+      changed_when: false
 
-- name: Copy otel-values.yaml
-  template:
+    - name: Require PEM certificates in the CA bundle
+      ansible.builtin.assert:
+        that: (otel_ca_bundle.data | default({}, true)).values() | select('search', '-----BEGIN CERTIFICATE-----') | list | length > 0
+        fail_msg: ConfigMap {{ otel_ca_configmap }} must contain at least one PEM certificate in its data.
+        quiet: true
+
+    - name: Record the version of the CA bundle
+      ansible.builtin.set_fact:
+        otel_ca_version: {stdout: "{{ otel_ca_bundle.metadata.resourceVersion }}"}
+  vars:
+    otel_ca_bundle: "{{ otel_ca_read.stdout | from_json }}"
+
+- name: Prepare the Collector image pull secret
+  when: suse_ai_registry_secret | length > 0
+  block:
+    - name: Check for the registry secret
+      ansible.builtin.command:
+        cmd: kubectl get secret {{ suse_ai_registry_secret | quote }} -n {{ otel_namespace | quote }} --ignore-not-found -o name
+      register: otel_registry_secret
+      changed_when: false
+
+    - name: Create the registry secret when missing
+      ansible.builtin.command:
+        cmd: kubectl apply --server-side --field-manager=suse-ai-stack-collector -f -
+        stdin: "{{ pull_secret | to_json }}"
+      vars:
+        registry_auth: "{{ (suse_ai_registry_username ~ ':' ~ suse_ai_registration_code) | b64encode }}"
+        docker_config: "{{ {'auths': {suse_ai_registry_server: {'auth': registry_auth}}} }}"
+        pull_secret:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: "{{ suse_ai_registry_secret }}"
+            namespace: "{{ otel_namespace }}"
+          type: kubernetes.io/dockerconfigjson
+          data:
+            .dockerconfigjson: "{{ docker_config | to_json | b64encode }}"
+      when: not otel_registry_secret.stdout
+      no_log: true
+
+- name: Render the native Collector Helm values
+  ansible.builtin.template:
     src: otel-values.yaml.j2
-    dest: ~/otel-values.yaml
+    dest: "{{ otel_collector_values_file }}"
+    mode: '0600'
+  register: otel_values
 
-- name: Install OpenTelemetry Collector
-  shell: |
-    if [[ {{ otel_collector_helm_repo }} == *"dp.apps.rancher.io"* ]]; then
-        helm registry login dp.apps.rancher.io/charts -u {{ application_collection_user_email }} -p {{ application_collection_user_token }}
-    elif [[ {{ otel_collector_helm_repo }} == *"{{ suse_ai_registry_server }}"* ]]; then
-        helm registry login {{ suse_ai_registry_server }} -u {{ suse_ai_registry_username }} -p {{ suse_ai_registration_code }}
-    fi
-    if [[ {{ otel_collector_helm_repo }} == oci://* ]]; then
-        helm upgrade --install {{ otel_collector_release_name }} {{ otel_collector_helm_repo }} -n {{ otel_namespace }} --create-namespace --version {{ otel_collector_helm_version }} -f otel-values.yaml
-    else
-        helm upgrade --install {{ otel_collector_release_name }} --repo {{ otel_collector_helm_repo }} -n {{ otel_namespace }} --create-namespace --version {{ otel_collector_helm_version }} -f otel-values.yaml
-    fi
+- name: Log Helm into the chart registry
+  ansible.builtin.command:
+    argv: [helm, registry, login, "{{ registry_host }}", --username, "{{ registry_user }}", --password-stdin]
+    stdin: "{{ registry_password }}"
+  vars:
+    registry_host: "{{ otel_collector_helm_repo | urlsplit('netloc') }}"
+    registry_user: "{{ application_collection_user_email if registry_host == 'dp.apps.rancher.io' else suse_ai_registry_username }}"
+    registry_password: "{{ application_collection_user_token if registry_host == 'dp.apps.rancher.io' else suse_ai_registration_code }}"
+  when:
+    - otel_collector_helm_repo.startswith('oci://')
+    - registry_host in ['dp.apps.rancher.io', suse_ai_registry_server]
+    - registry_password is defined and registry_password | length > 0
+  changed_when: false
+  no_log: true
+
+- name: Install or upgrade the native OpenTelemetry Collector
+  ansible.builtin.command:
+    cmd: >-
+      helm upgrade --install {{ otel_collector_release_name | quote }}
+      {% if otel_collector_helm_repo is match('^https?://') and not otel_collector_helm_repo.endswith('.tgz') %}
+      opentelemetry-collector --repo
+      {% endif %}
+      {{ otel_collector_helm_repo | quote }} --namespace {{ otel_namespace | quote }}
+      --version {{ otel_collector_helm_version | quote }} --values {{ otel_values.dest | quote }}
+      --reset-values --wait --timeout 5m
   register: otel_collector_deploy_result
   until: otel_collector_deploy_result.rc == 0
   retries: 3
   delay: 20
-
-- name: Wait for OpenTelemetry Collector rollout to finish
-  shell: |
-    kubectl rollout status deployment/{{ otel_collector_release_name }} -n {{ otel_namespace }} --timeout=120s
-  register: rollout_status
-  failed_when: "'successfully rolled out' not in rollout_status.stdout"
-  retries: 5
-  delay: 10
-  until: rollout_status.rc == 0

@@ -14,7 +14,7 @@ At its core, the stack is consist of the following:
 * [Ollama][ollama] [LLM][llm] platform
 * [Open WebUI][open-webui], front-end for [Ollama][ollama]
 * [Milvus][milvus], Vector DB for AI stack
-* [OpenTelemetry Collector][otel], tracing, metrics and log collector
+* [OpenTelemetry Collector][otel], tracing, metrics and log collector ([Stack configuration](roles/opentelemetry-collector/README.md))
 * [SUSE Observability][suse-obs], full observability platform
 
 The stack is self-contained, designed to run on a local environment. However,

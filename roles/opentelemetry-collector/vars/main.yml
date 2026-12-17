@@ -1,0 +1,63 @@
+# Derived values shared by the validation tasks, the values template and the tests.
+# Inventory settings belong in defaults/main.yml.
+
+# Keep a list of three strings across ansible-core versions. Before 2.19,
+# templated tuples and None could both become strings.
+otel_endpoint_groups: >-
+  {{ endpoint | string | regex_findall('^(?:(https?)://)?(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_.-]+)(?::([0-9]{1,5}))?/?$')
+     | first | default(['', '', '']) | list }}
+otel_endpoint_scheme: "{{ otel_endpoint_groups[0] }}"
+otel_endpoint_host: "{{ otel_endpoint_groups[1] }}"
+otel_endpoint_port: "{{ otel_endpoint_groups[2] }}"
+
+# An empty transport is unresolved. False explicitly selects TLS.
+otel_otlp_insecure_set: "{{ otel_otlp_insecure | default('') not in [none, ''] }}"
+otel_otlp_insecure_explicit: "{{ otel_otlp_insecure | default('') | string | lower in ['true', 'false', 'yes', 'no'] }}"
+otel_otlp_plaintext: >-
+  {{ (otel_endpoint_scheme == 'http') if otel_endpoint_scheme
+     else (otel_otlp_insecure | bool if otel_otlp_insecure_explicit | bool else '') }}
+otel_otlp_authority: >-
+  {{ otel_endpoint_host ~ ':' ~ (otel_endpoint_port or ('443' if otel_endpoint_scheme == 'https' else '80')) }}
+
+# Validate before changing the cluster and when rendering the values on their own.
+otel_endpoint_error: >-
+  {%- if otel_endpoint_host == '' or (otel_endpoint_port != '' and not 1 <= otel_endpoint_port | int <= 65535) -%}
+    otel_endpoint must be http://host[:port], https://host[:port] or host:port,
+    without a path, and any port must be between 1 and 65535.
+  {%- elif not otel_endpoint_scheme and (otel_endpoint_port == '' or otel_otlp_plaintext == '') -%}
+    otel_endpoint {{ endpoint | string | to_json }} has no scheme. Earlier Stack releases sent it in plaintext.
+    Set an http:// or https:// scheme for plaintext or TLS, respectively,
+    or supply host:port and set otel_otlp_insecure to true or false.
+  {%- elif otel_otlp_insecure_set | bool and not otel_otlp_insecure_explicit | bool -%}
+    Set otel_otlp_insecure to true or false.
+  {%- elif otel_endpoint_scheme and otel_otlp_insecure_set | bool and otel_otlp_insecure | bool != otel_otlp_plaintext | bool -%}
+    otel_otlp_insecure={{ otel_otlp_insecure }} conflicts with the {{ otel_endpoint_scheme }}://
+    scheme of otel_endpoint. Remove otel_otlp_insecure or change the scheme.
+  {%- else -%}{{ '' }}{%- endif -%}
+
+# Image and chart validated together for the packaged pipelines.
+otel_validated_image_tag: 0.165.0
+otel_validated_chart_version: 0.178.3
+otel_retired_image_repository: ai/containers/suse-ai-opentelemetry-collector
+
+# Earlier versions of the role recorded ownership only through server-side apply.
+otel_api_key_owner_annotation: suse.com/collector-api-key
+otel_api_key_field_manager: suse-ai-stack-collector
+otel_secret_object: "{{ (otel_secret_read.stdout | default('', true) | from_json) if otel_secret_read.stdout | default('') else {} }}"
+otel_api_key_current: "{{ (otel_secret_object.data | default({}, true)).API_KEY | default('') }}"
+otel_api_key_supplied: "{{ suse_observability_api_key | default('', true) | string }}"
+otel_api_key_owner: >-
+  {{ ((otel_secret_object.metadata | default({})).annotations | default({}, true))[otel_api_key_owner_annotation] | default('') }}
+otel_api_key_managed: >-
+  {{ otel_api_key_owner == 'stack'
+     or (not otel_api_key_owner and (otel_secret_object.metadata | default({})).managedFields | default([], true)
+         | selectattr('manager', 'equalto', otel_api_key_field_manager)
+         | selectattr('fieldsV1.f:data.f:API_KEY', 'defined') | list | length > 0) }}
+otel_api_key_action: >-
+  {%- if not otel_api_key_current -%}provision
+  {%- elif not otel_api_key_supplied -%}keep
+  {%- elif otel_api_key_current == otel_api_key_supplied | b64encode -%}
+    {{ 'keep' if otel_api_key_owner or otel_api_key_managed | bool else 'adopt' }}
+  {%- elif otel_api_key_managed | bool -%}rotate
+  {%- else -%}preserve-external
+  {%- endif -%}

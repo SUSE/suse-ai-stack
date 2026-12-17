@@ -1,0 +1,233 @@
+# Run the complete role against kubectl and helm doubles to check secret handling.
+#   ansible-playbook -i localhost, roles/opentelemetry-collector/tests/simulate.yml
+# The Collector pods roll only when the values passed to Helm change.
+- name: Simulate Stack reruns against a recorded cluster
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    scratch: "{{ lookup('env', 'TMPDIR') | default('/tmp', true) }}/otel-role-simulation-{{ 99999999 | random(seed=playbook_dir) }}"
+    state_file: "{{ scratch }}/state.json"
+    helm_log: "{{ scratch }}/helm.json"
+    secret_key: secret/observability/open-telemetry-collector
+    otel_collector_values_file: "{{ scratch }}/otel-values.yaml"
+    opensearch_admin_password: search-password
+    registry_secret:
+      metadata: {name: suse-ai-registry, namespace: observability, resourceVersion: '1'}
+      data: {.dockerconfigjson: e30=}
+    state: "{{ lookup('file', state_file) | from_json }}"
+    secret: "{{ state.objects[secret_key] }}"
+    releases: "{{ lookup('file', helm_log) | from_json }}"
+  environment:
+    PATH: "{{ playbook_dir }}/fakes:{{ lookup('env', 'PATH') }}"
+    FAKE_KUBE_STATE: "{{ state_file }}"
+    FAKE_HELM_LOG: "{{ helm_log }}"
+  tasks:
+    - name: Remove state from an interrupted run
+      ansible.builtin.file:
+        path: "{{ scratch }}"
+        state: absent
+
+    - name: Create the scratch directory
+      ansible.builtin.file:
+        path: "{{ scratch }}"
+        state: directory
+        mode: '0700'
+
+    - name: Seed an empty cluster
+      ansible.builtin.copy:
+        dest: "{{ state_file }}"
+        content: "{{ {'objects': {'secret/observability/suse-ai-registry': registry_secret}, 'version': 100, 'writes': []} | to_json }}"
+        mode: '0600'
+
+    - name: Provision the Stack key and report retired topology settings
+      ansible.builtin.include_role:
+        name: "{{ playbook_dir | dirname }}"
+      vars:
+        suse_observability_api_key: stack-key-1
+        otel_topology_ep: http://router:8080
+        otel_topology_endpoint: http://router:8080
+
+    - name: Check the provisioned secret
+      ansible.builtin.assert:
+        that:
+          - secret.data.API_KEY == 'stack-key-1' | b64encode
+          - secret.data.ELASTICSEARCH_PASSWORD == 'search-password' | b64encode
+          - secret.metadata.annotations['suse.com/collector-api-key'] == 'stack'
+          - releases | length == 1
+          - "'stack-key-1' not in releases[0] and 'search-password' not in releases[0]"
+        quiet: true
+
+    - name: Add data owned by another tool
+      ansible.builtin.copy:
+        dest: "{{ state_file }}"
+        content: "{{ state | combine({'objects': {secret_key: secret | combine({'data': {'unrelated': 'b3RoZXI='}}, recursive=true)}}, recursive=true) | to_json }}"
+        mode: '0600'
+
+    - name: Record the state before an unchanged rerun
+      ansible.builtin.set_fact:
+        before_rerun: "{{ state }}"
+
+    - name: Rerun with the same key
+      ansible.builtin.include_role:
+        name: "{{ playbook_dir | dirname }}"
+      vars:
+        suse_observability_api_key: stack-key-1
+
+    - name: Check that the rerun wrote nothing and kept the pods
+      ansible.builtin.assert:
+        that:
+          - state.writes == before_rerun.writes
+          - secret.metadata.resourceVersion == before_rerun.objects[secret_key].metadata.resourceVersion
+          - releases | length == 2
+          - releases[1] == releases[0]
+        quiet: true
+
+    - name: Rotate the Stack key
+      ansible.builtin.include_role:
+        name: "{{ playbook_dir | dirname }}"
+      vars:
+        suse_observability_api_key: stack-key-2
+
+    - name: Check the rotation
+      ansible.builtin.assert:
+        that:
+          - secret.data.API_KEY == 'stack-key-2' | b64encode
+          - secret.data.ELASTICSEARCH_PASSWORD == 'search-password' | b64encode
+          - secret.data.unrelated == 'b3RoZXI='
+          - "state.writes[-1] == {'verb': 'apply', 'object': secret_key, 'keys': ['API_KEY']}"
+          - state.writes | length == before_rerun.writes | length + 1
+          - releases | length == 3
+          - releases[2] != releases[1]
+          - "'stack-key-2' not in releases[2]"
+        quiet: true
+
+    - name: Rerun after the rotation
+      ansible.builtin.include_role:
+        name: "{{ playbook_dir | dirname }}"
+      vars:
+        suse_observability_api_key: stack-key-2
+
+    - name: Check that the rotated key is stable
+      ansible.builtin.assert:
+        that:
+          - state.writes | length == before_rerun.writes | length + 1
+          - releases[3] == releases[2]
+        quiet: true
+
+    - name: Remove the annotation to simulate the earlier server-side apply revision
+      ansible.builtin.copy:
+        dest: "{{ state_file }}"
+        content: "{{ state | combine({'objects': state.objects | combine({secret_key: earlier_secret})}) | to_json }}"
+        mode: '0600'
+      vars:
+        earlier_secret: "{{ secret | combine({'metadata': secret.metadata | combine({'annotations': {}})}) }}"
+
+    - name: Rotate the key owned only through managed fields
+      ansible.builtin.include_role:
+        name: "{{ playbook_dir | dirname }}"
+      vars:
+        suse_observability_api_key: stack-key-3
+
+    - name: Check the previous revision's key was rotated and annotated
+      ansible.builtin.assert:
+        that:
+          - secret.data.API_KEY == 'stack-key-3' | b64encode
+          - secret.metadata.annotations['suse.com/collector-api-key'] == 'stack'
+          - secret.data.unrelated == 'b3RoZXI='
+        quiet: true
+
+    - name: Replace the secret with an externally managed key
+      ansible.builtin.copy:
+        dest: "{{ state_file }}"
+        content: >-
+          {{ state | combine({'objects': state.objects | combine({secret_key: {
+               'metadata': {'name': 'open-telemetry-collector', 'namespace': 'observability', 'resourceVersion': '500',
+                            'managedFields': [{'manager': 'kubectl-create', 'operation': 'Update'}]},
+               'data': {'API_KEY': 'external-key' | b64encode, 'ELASTICSEARCH_PASSWORD': 'search-password' | b64encode,
+                        'unrelated': 'b3RoZXI='}}})}) | to_json }}
+        mode: '0600'
+
+    - name: Record the state with the external key
+      ansible.builtin.set_fact:
+        before_external: "{{ state }}"
+
+    - name: Run with a different Stack key
+      ansible.builtin.include_role:
+        name: "{{ playbook_dir | dirname }}"
+      vars:
+        suse_observability_api_key: stack-key-3
+
+    - name: Check that the external key and its secret were preserved
+      ansible.builtin.assert:
+        that:
+          - secret == before_external.objects[secret_key]
+          - state.writes == before_external.writes
+        quiet: true
+
+    - name: Replace the secret with one created by an earlier Stack release
+      ansible.builtin.copy:
+        dest: "{{ state_file }}"
+        content: >-
+          {{ state | combine({'objects': state.objects | combine({secret_key: {
+               'metadata': {'name': 'open-telemetry-collector', 'namespace': 'observability', 'resourceVersion': '600',
+                            'managedFields': [{'manager': 'kubectl-create', 'operation': 'Update'}]},
+               'data': {'API_KEY': 'stack-key-3' | b64encode, 'ELASTICSEARCH_PASSWORD': 'search-password' | b64encode}}})})
+          | to_json }}
+        mode: '0600'
+
+    - name: Upgrade the earlier release
+      ansible.builtin.include_role:
+        name: "{{ playbook_dir | dirname }}"
+      vars:
+        suse_observability_api_key: stack-key-3
+
+    - name: Record the adopted secret
+      ansible.builtin.set_fact:
+        adopted: "{{ state }}"
+
+    - name: Rotate the adopted key
+      ansible.builtin.include_role:
+        name: "{{ playbook_dir | dirname }}"
+      vars:
+        suse_observability_api_key: stack-key-4
+
+    - name: Check adoption and the following rotation
+      ansible.builtin.assert:
+        that:
+          - adopted.objects[secret_key].metadata.annotations['suse.com/collector-api-key'] == 'stack'
+          - adopted.objects[secret_key].data.API_KEY == 'stack-key-3' | b64encode
+          - secret.data.API_KEY == 'stack-key-4' | b64encode
+          - secret.data.ELASTICSEARCH_PASSWORD == 'search-password' | b64encode
+        quiet: true
+
+    - name: Record the state before an ambiguous endpoint
+      ansible.builtin.set_fact:
+        before_rejection: "{{ state }}"
+        releases_before_rejection: "{{ releases | length }}"
+
+    - name: Reject an endpoint without a scheme before changing the cluster
+      block:
+        - name: Run with an ambiguous endpoint
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir | dirname }}"
+          vars:
+            suse_observability_api_key: stack-key-5
+            otel_endpoint: collector.example:4317
+
+        - name: Fail on acceptance
+          ansible.builtin.fail:
+            msg: The role accepted an endpoint without a scheme or transport.
+      rescue:
+        - name: Check that nothing changed
+          ansible.builtin.assert:
+            that:
+              - "'Earlier Stack releases sent it in plaintext' in ansible_failed_result.msg"
+              - state == before_rejection
+              - releases | length == releases_before_rejection | int
+            quiet: true
+
+    - name: Remove the scratch directory
+      ansible.builtin.file:
+        path: "{{ scratch }}"
+        state: absent

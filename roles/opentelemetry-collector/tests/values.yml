@@ -1,0 +1,399 @@
+# Render and validate the Collector role without a cluster.
+#   ansible-playbook -i localhost, roles/opentelemetry-collector/tests/values.yml
+# Optional checks against released artifacts:
+#   -e otel_packaged_config_dir=<directory with the image's /otelcol files>
+#   -e otel_chart_archive=<opentelemetry-collector chart .tgz>
+- name: Check the native Collector values without a cluster
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../defaults/main.yml
+    - ../vars/main.yml
+  vars:
+    otel_secret_versions:
+      results: [{stdout: '12'}]
+    values: "{{ lookup('template', playbook_dir ~ '/../templates/otel-values.yaml.j2') | from_yaml }}"
+    env: "{{ values.extraEnvs | selectattr('value', 'defined') | list | items2dict(key_name='name', value_name='value') }}"
+    env_refs: "{{ values.extraEnvs | selectattr('valueFrom', 'defined') | list | items2dict(key_name='name', value_name='valueFrom') }}"
+  tasks:
+    - name: Use the packaged configuration and map each endpoint to its transport
+      ansible.builtin.assert:
+        that:
+          - not values.configMap.create
+          - values.command.extraArgs[0] == '--config=/otelcol/collector-config.yaml'
+          - env.OTLP_ENDPOINT == item.authority
+          - env.OTLP_INSECURE == item.insecure
+        quiet: true
+      vars:
+        endpoint: "{{ item.endpoint }}"
+        otel_otlp_insecure: "{{ item.otlp_insecure | default('') }}"
+      loop:
+        - {endpoint: 'http://collector.svc:4317', authority: 'collector.svc:4317', insecure: 'true'}
+        - {endpoint: 'https://backend.example', authority: 'backend.example:443', insecure: 'false'}
+        - {endpoint: 'http://backend.example', authority: 'backend.example:80', insecure: 'true'}
+        - {endpoint: 'http://[::1]:4317/', authority: '[::1]:4317', insecure: 'true'}
+        - {endpoint: 'https://backend.example:65535', authority: 'backend.example:65535', insecure: 'false'}
+        - {endpoint: 'collector.svc:4317', otlp_insecure: true, authority: 'collector.svc:4317', insecure: 'true'}
+        - {endpoint: 'collector.svc:4317', otlp_insecure: 'false', authority: 'collector.svc:4317', insecure: 'false'}
+        - {endpoint: 'http://collector.svc:4317', otlp_insecure: true, authority: 'collector.svc:4317', insecure: 'true'}
+
+    - name: Keep the deployment playbook default in plaintext
+      ansible.builtin.assert:
+        that:
+          - env.OTLP_ENDPOINT == 'suse-observability-otel-collector.suse-observability.svc.cluster.local:4317'
+          - env.OTLP_INSECURE == 'true'
+        quiet: true
+
+    - name: Refuse to render an unresolved transport
+      block:
+        - name: Render with a bare endpoint
+          ansible.builtin.set_fact:
+            unresolved: "{{ lookup('template', playbook_dir ~ '/../templates/otel-values.yaml.j2', template_vars={'endpoint': 'collector.svc:4317'}) }}"
+
+        - name: Fail on rendering
+          ansible.builtin.fail:
+            msg: The template chose a transport for an endpoint without a scheme.
+      rescue:
+        - name: Check the message
+          ansible.builtin.assert:
+            that: "'Set an http:// or https:// scheme' in ansible_failed_result.msg"
+            quiet: true
+
+    - name: Accept valid settings
+      ansible.builtin.include_tasks: ../tasks/validate.yml
+      vars:
+        endpoint: "{{ item.endpoint }}"
+        otel_otlp_insecure: "{{ item.otlp_insecure | default(none) }}"
+        enable_vllm_deployment: true
+        otel_vllm_metrics_port: "{{ item.vllm_port | default(8000) }}"
+      loop:
+        - {endpoint: 'http://collector.svc:4317'}
+        - {endpoint: 'https://backend.example:1'}
+        - {endpoint: 'collector.svc:65535', otlp_insecure: false}
+        - {endpoint: 'https://backend.example', otlp_insecure: false, vllm_port: 65535}
+
+    - name: Reject ambiguous, contradictory and invalid settings
+      ansible.builtin.include_tasks: expect_failure.yml
+      vars:
+        endpoint: "{{ item.endpoint | default('http://collector.svc:4317') }}"
+        otel_otlp_insecure: "{{ item.otlp_insecure | default(none) }}"
+        enable_vllm_deployment: "{{ item.vllm_port is defined }}"
+        otel_vllm_metrics_port: "{{ item.vllm_port | default(8000) }}"
+        otel_collector_image_repository: "{{ item.repository | default('ai/containers/suse/suse-ai-opentelemetry-collector') }}"
+        otel_collector_image_tag: "{{ item.image | default('0.165.0') }}"
+        otel_collector_helm_version: "{{ item.chart | default('0.178.3') }}"
+        otel_collector_helm_repo: "{{ item.repo | default('oci://dp.apps.rancher.io/charts/opentelemetry-collector') }}"
+        expected_message: "{{ item.message }}"
+      loop:
+        - {endpoint: 'collector.svc:4317', message: 'Earlier Stack releases sent it in plaintext'}
+        - {endpoint: 'collector.svc', otlp_insecure: true, message: 'has no scheme'}
+        - {endpoint: 'collector.svc:4317', otlp_insecure: 'maybe', message: 'has no scheme'}
+        - {endpoint: 'https://collector.svc:4317', otlp_insecure: 'maybe', message: 'Set otel_otlp_insecure'}
+        - {endpoint: 'https://backend.example:4317', otlp_insecure: true, message: 'conflicts with the https://'}
+        - {endpoint: 'http://collector.svc:4317', otlp_insecure: false, message: 'conflicts with the http://'}
+        - {endpoint: 'http://collector.svc:0', message: 'between 1 and 65535'}
+        - {endpoint: 'https://backend.example:65536', message: 'between 1 and 65535'}
+        - {endpoint: 'collector.svc:99999999', otlp_insecure: false, message: 'between 1 and 65535'}
+        - {endpoint: 'collector.svc:99999999', message: 'between 1 and 65535'}
+        - {endpoint: 'grpc://collector.svc:4317', message: 'must be http://host'}
+        - {endpoint: 'https://backend.example/otlp', message: 'without a path'}
+        - {endpoint: 'https://user@backend.example', message: 'without a path'}
+        - {vllm_port: 0, message: 'otel_vllm_metrics_port'}
+        - {vllm_port: 65536, message: 'otel_vllm_metrics_port'}
+        - {repository: 'ai/containers/suse-ai-opentelemetry-collector', image: '0.149.0', message: 'Remove inventory pins'}
+        - {image: '0.149.0', message: 'Remove inventory pins'}
+        - {chart: '0.149.0', message: 'Remove inventory pins'}
+        - {repo: '/srv/charts/opentelemetry-collector-0.149.0.tgz', message: 'keep the chart archive name'}
+
+    - name: Keep the offline inventory on the Collector image and chart selected by the role
+      ansible.builtin.assert:
+        that:
+          - script is search('\ncollector_image="' ~ (default_image | regex_escape) ~ '"\n')
+          - script is search('\ncollector_chart="opentelemetry-collector-' ~ (otel_collector_helm_version | regex_escape) ~ '\.tgz"\n')
+          - charts is search('(?m)^' ~ (otel_collector_helm_repo | regex_escape) ~ ':' ~ (otel_collector_helm_version | regex_escape) ~ '$')
+          - otel_collector_image_tag == otel_validated_image_tag and otel_collector_helm_version == otel_validated_chart_version
+        fail_msg: >-
+          Update air-gapped-install/SUSE-AI-get-images.sh and charts.txt to {{ default_image }} and chart
+          {{ otel_collector_helm_version }}, and the validated versions in vars/main.yml.
+        quiet: true
+      vars:
+        default_image: "{{ otel_collector_image_registry }}/{{ otel_collector_image_repository }}:{{ otel_collector_image_tag }}"
+        script: "{{ lookup('file', playbook_dir ~ '/../../../air-gapped-install/SUSE-AI-get-images.sh') }}"
+        charts: "{{ lookup('file', playbook_dir ~ '/../../../air-gapped-install/charts.txt') }}"
+
+    - name: Treat a null transport override as unset
+      ansible.builtin.assert:
+        that: env.OTLP_INSECURE == 'false'
+        quiet: true
+      vars:
+        endpoint: https://collector.svc:4317
+        otel_otlp_insecure: null
+
+    - name: Check dedicated-cluster identity and custom vLLM discovery
+      ansible.builtin.assert:
+        that:
+          - env.K8S_CLUSTER_NAME == 'suse-ai'
+          - env.VLLM_METRICS_PORT == '0'
+          - values.command.extraArgs[-1] == '--config=env:VLLM_SCRAPE_CONFIG'
+          - custom_job.kubernetes_sd_configs[0].namespaces.names == ['inference']
+          - custom_job.relabel_configs[0].regex == '.*engine.*'
+          - custom_job.relabel_configs[1].regex == '.*:8100'
+          # The overlay adds one receiver and leaves every other pipeline to the image.
+          - overlay.service.pipelines.keys() | list == ['metrics/prometheus']
+          - overlay.service.pipelines['metrics/prometheus'].keys() | list == ['receivers']
+          - overlay.service.pipelines['metrics/prometheus'].receivers == ['prometheus', 'prometheus/vllm']
+          - overlay.receivers.keys() | list == ['prometheus/vllm']
+        quiet: true
+      vars:
+        suse_ai_cluster: {}
+        enable_vllm_deployment: true
+        otel_vllm_namespace: inference
+        otel_vllm_release_name: engine
+        otel_vllm_metrics_port: 8100
+        overlay: "{{ env.VLLM_SCRAPE_CONFIG | from_yaml }}"
+        custom_job: "{{ overlay.receivers['prometheus/vllm'].config.scrape_configs[0] }}"
+
+    - name: Use the packaged vLLM job for the Stack release without an overlay
+      ansible.builtin.assert:
+        that:
+          - env.VLLM_METRICS_PORT == '8000'
+          - "'VLLM_SCRAPE_CONFIG' not in env"
+          - values.command.extraArgs | select('search', 'VLLM') | list == []
+        quiet: true
+      vars:
+        enable_vllm_deployment: true
+
+    - name: Keep inactive product profiles and credentials out of the pod
+      ansible.builtin.assert:
+        that:
+          - values.command.extraArgs == ['--config=/otelcol/collector-config.yaml']
+          - env.VLLM_METRICS_PORT == '0'
+          - "'ELASTICSEARCH_PASSWORD' not in values.extraEnvs | map(attribute='name')"
+          - "'MILVUS_METRICS_ENDPOINT' not in env and 'QDRANT_METRICS_ENDPOINT' not in env"
+        quiet: true
+      vars:
+        enable_vllm_deployment: false
+        otel_scrape_milvus: false
+        otel_scrape_qdrant: false
+        otel_scrape_opensearch: false
+        otel_milvus_endpoint: milvus.example:9091
+        otel_qdrant_endpoint: qdrant.example:6333
+
+    - name: Scrape static Milvus and Qdrant targets through the packaged profiles
+      ansible.builtin.assert:
+        that:
+          - values.command.extraArgs[1:] == ['--config=/otelcol/milvus.yaml', '--config=/otelcol/qdrant.yaml', '--config=/otelcol/opensearch.yaml']
+          - env.MILVUS_METRICS_ENDPOINT == 'milvus.example:9091'
+          - env.QDRANT_METRICS_ENDPOINT == 'qdrant.example:6333'
+        quiet: true
+      vars:
+        otel_milvus_endpoint: milvus.example:9091
+        otel_qdrant_endpoint: qdrant.example:6333
+
+    - name: Use discovery when no static target is set
+      ansible.builtin.assert:
+        that: "'MILVUS_METRICS_ENDPOINT' not in env and 'QDRANT_METRICS_ENDPOINT' not in env"
+        quiet: true
+
+    - name: Reference the Stack password in the Collector secret
+      ansible.builtin.assert:
+        that:
+          - "env_refs.ELASTICSEARCH_PASSWORD.secretKeyRef == {'name': 'open-telemetry-collector', 'key': 'ELASTICSEARCH_PASSWORD'}"
+          - "env_refs.API_KEY.secretKeyRef == {'name': 'open-telemetry-collector', 'key': 'API_KEY'}"
+          - "'MySecurePass123' not in values | to_json"
+        quiet: true
+      vars:
+        otel_opensearch_password: MySecurePass123
+
+    - name: Reference an external OpenSearch secret and track both secret versions
+      ansible.builtin.assert:
+        that:
+          - "env_refs.ELASTICSEARCH_PASSWORD.secretKeyRef == {'name': 'search-credentials', 'key': 'password'}"
+          - env_refs.API_KEY.secretKeyRef.name == 'open-telemetry-collector'
+          - values.podAnnotations['suse.com/collector-secret-versions'] == '12-34'
+          - rotated.podAnnotations['suse.com/collector-secret-versions'] == '12-35'
+          - env.ELASTICSEARCH_ENDPOINT == 'https://search.example:9200'
+        quiet: true
+      vars:
+        otel_opensearch_existing_secret: search-credentials
+        otel_opensearch_secret_key: password
+        otel_opensearch_endpoint: https://search.example:9200
+        otel_secret_versions:
+          results: [{stdout: '12'}, {stdout: '34'}]
+        rotated: >-
+          {{ lookup('template', playbook_dir ~ '/../templates/otel-values.yaml.j2',
+             template_vars={'otel_secret_versions': {'results': [{'stdout': '12'}, {'stdout': '35'}]}}) | from_yaml }}
+
+    - name: Add a private CA in a dedicated directory and roll pods when it changes
+      ansible.builtin.assert:
+        that:
+          - "values.extraVolumes == [{'name': 'ca-bundle', 'configMap': {'name': 'otlp-ca'}}]"
+          - "values.extraVolumeMounts == [{'name': 'ca-bundle', 'mountPath': '/etc/suse-ai/ca', 'readOnly': true}]"
+          - env.SSL_CERT_DIR == '/etc/ssl/certs:/etc/suse-ai/ca'
+          - values.podAnnotations['suse.com/collector-ca-version'] == '77'
+          - rotated.podAnnotations['suse.com/collector-ca-version'] == '78'
+          - rotated.podAnnotations['suse.com/collector-secret-versions'] == values.podAnnotations['suse.com/collector-secret-versions']
+        quiet: true
+      vars:
+        otel_ca_configmap: otlp-ca
+        otel_ca_version: {stdout: '77'}
+        rotated: >-
+          {{ lookup('template', playbook_dir ~ '/../templates/otel-values.yaml.j2',
+             template_vars={'otel_ca_version': {'stdout': '78'}}) | from_yaml }}
+
+    - name: Leave the image trust store alone without a CA bundle
+      ansible.builtin.assert:
+        that:
+          - "'extraVolumes' not in values and 'extraVolumeMounts' not in values"
+          - "'SSL_CERT_DIR' not in env"
+          - "'suse.com/collector-ca-version' not in values.podAnnotations"
+        quiet: true
+
+    - name: Rotate only the API key written by the Stack
+      ansible.builtin.assert:
+        that: otel_api_key_action == item.action
+        quiet: true
+      vars:
+        stack_key: c3RhY2sta2V5
+        suse_observability_api_key: "{{ item.supplied }}"
+        otel_secret_read:
+          stdout: "{{ item.secret | to_json if item.secret else '' }}"
+      loop_control:
+        label: "{{ item.case }}"
+      loop:
+        - {case: absent, secret: '', supplied: stack-key, action: provision}
+        - {case: without key, secret: {data: {other: eA==}}, supplied: stack-key, action: provision}
+        - {case: annotated current, secret: {metadata: {annotations: {suse.com/collector-api-key: stack}}, data: {API_KEY: c3RhY2sta2V5}}, supplied: stack-key, action: keep}
+        - {case: annotated rotated, secret: {metadata: {annotations: {suse.com/collector-api-key: stack}}, data: {API_KEY: b2xk}}, supplied: stack-key, action: rotate}
+        - {case: earlier role revision, secret: {metadata: {managedFields: [{manager: suse-ai-stack-collector, fieldsV1: {'f:data': {'f:API_KEY': {}}}}]}, data: {API_KEY: b2xk}}, supplied: stack-key, action: rotate}
+        - {case: other manager field, secret: {metadata: {managedFields: [{manager: suse-ai-stack-collector, fieldsV1: {'f:data': {'f:ELASTICSEARCH_PASSWORD': {}}}}]}, data: {API_KEY: b2xk}}, supplied: stack-key, action: preserve-external}
+        - case: unrelated field named API_KEY
+          secret:
+            metadata:
+              managedFields: [{manager: suse-ai-stack-collector, fieldsV1: {'f:metadata': {'f:annotations': {'f:API_KEY': {}}}}}]
+            data: {API_KEY: b2xk}
+          supplied: stack-key
+          action: preserve-external
+        - case: explicit external owner overrides old managed fields
+          secret:
+            metadata:
+              annotations: {suse.com/collector-api-key: external}
+              managedFields: [{manager: suse-ai-stack-collector, fieldsV1: {'f:data': {'f:API_KEY': {}}}}]
+            data: {API_KEY: b2xk}
+          supplied: stack-key
+          action: preserve-external
+        - {case: external, secret: {metadata: {managedFields: [{manager: kubectl-create}]}, data: {API_KEY: ZXh0ZXJuYWw=}}, supplied: stack-key, action: preserve-external}
+        - {case: foreign annotation, secret: {metadata: {annotations: {suse.com/collector-api-key: external}}, data: {API_KEY: ZXh0ZXJuYWw=}}, supplied: stack-key, action: preserve-external}
+        - {case: matching key with external owner, secret: {metadata: {annotations: {suse.com/collector-api-key: external}}, data: {API_KEY: c3RhY2sta2V5}}, supplied: stack-key, action: keep}
+        - {case: earlier release, secret: {metadata: {managedFields: [{manager: kubectl-create}]}, data: {API_KEY: c3RhY2sta2V5}}, supplied: stack-key, action: adopt}
+        - {case: no supplied key, secret: {data: {API_KEY: ZXh0ZXJuYWw=}}, supplied: '', action: keep}
+
+- name: Check the vLLM overlay against the packaged Collector configuration
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../defaults/main.yml
+    - ../vars/main.yml
+  vars:
+    otel_secret_versions:
+      results: [{stdout: '12'}]
+    values: "{{ lookup('template', playbook_dir ~ '/../templates/otel-values.yaml.j2') | from_yaml }}"
+    env: "{{ values.extraEnvs | selectattr('value', 'defined') | list | items2dict(key_name='name', value_name='value') }}"
+    packaged: "{{ lookup('file', otel_packaged_config_dir ~ '/collector-config.yaml') | from_yaml }}"
+    profiles: >-
+      {{ query('ansible.builtin.file', otel_packaged_config_dir ~ '/milvus.yaml', otel_packaged_config_dir ~ '/qdrant.yaml',
+               otel_packaged_config_dir ~ '/opensearch.yaml') | map('from_yaml') | list }}
+    overlay: "{{ env.VLLM_SCRAPE_CONFIG | from_yaml }}"
+    # The Collector merges maps and replaces lists across --config sources.
+    merged: "{{ packaged | combine(overlay, recursive=true, list_merge='replace') }}"
+    base_pipeline: "{{ packaged.service.pipelines['metrics/prometheus'] }}"
+    merged_pipeline: "{{ merged.service.pipelines['metrics/prometheus'] }}"
+  tasks:
+    - name: Keep DCGM, Milvus and Qdrant when the overlay adds the custom vLLM receiver
+      when: otel_packaged_config_dir is defined
+      vars:
+        enable_vllm_deployment: true
+        otel_vllm_namespace: inference
+      ansible.builtin.assert:
+        that:
+          - packaged.receivers.prometheus.config.scrape_configs | map(attribute='job_name') | select('equalto', 'gpu-metrics') | list | length == 1
+          - base_pipeline.receivers | difference(merged_pipeline.receivers) == []
+          - merged_pipeline.receivers == base_pipeline.receivers + ['prometheus/vllm']
+          - merged_pipeline | dict2items | rejectattr('key', 'equalto', 'receivers') | list
+            == base_pipeline | dict2items | rejectattr('key', 'equalto', 'receivers') | list
+          - merged.service.pipelines | dict2items | rejectattr('key', 'equalto', 'metrics/prometheus') | list
+            == packaged.service.pipelines | dict2items | rejectattr('key', 'equalto', 'metrics/prometheus') | list
+          - profiles | map(attribute='service.pipelines') | map('dict2items') | flatten | map(attribute='key')
+            | select('equalto', 'metrics/prometheus') | list == []
+          - profiles | map(attribute='service.pipelines') | map('dict2items') | flatten | map(attribute='key') | list
+            | length == 3
+        fail_msg: >-
+          The custom vLLM overlay no longer preserves the packaged metrics/prometheus pipeline. Packaged receivers:
+          {{ base_pipeline.receivers }}; merged: {{ merged_pipeline.receivers }}.
+
+- name: Render the Stack values with the Collector chart
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../defaults/main.yml
+    - ../vars/main.yml
+  vars:
+    otel_secret_versions:
+      results: [{stdout: '12'}, {stdout: '34'}]
+    otel_ca_version: {stdout: '77'}
+  tasks:
+    - name: Render the chart
+      when: otel_chart_archive is defined
+      vars:
+        otel_ca_configmap: otlp-ca
+        otel_opensearch_existing_secret: search-credentials
+        enable_vllm_deployment: true
+        otel_vllm_namespace: inference
+      block:
+        - name: Create a scratch directory
+          ansible.builtin.tempfile:
+            state: directory
+          register: scratch
+
+        - name: Write the values
+          ansible.builtin.template:
+            src: ../templates/otel-values.yaml.j2
+            dest: "{{ scratch.path }}/values.yaml"
+            mode: '0600'
+
+        - name: Template the chart
+          ansible.builtin.command:
+            argv: [helm, template, opentelemetry-collector, "{{ otel_chart_archive }}", --namespace, observability, --values, "{{ scratch.path }}/values.yaml"]
+          register: rendered
+          changed_when: false
+
+        - name: Check the Deployment
+          ansible.builtin.assert:
+            that:
+              - container.image == 'registry.suse.com/ai/containers/suse/suse-ai-opentelemetry-collector:0.165.0'
+              - container.command == ['/otelcol/otelcol-custom']
+              - container.args[:1] == ['--config=/otelcol/collector-config.yaml']
+              - container.args[-1] == '--config=env:VLLM_SCRAPE_CONFIG'
+              - env.SSL_CERT_DIR == '/etc/ssl/certs:/etc/suse-ai/ca'
+              - container.volumeMounts | selectattr('name', 'equalto', 'ca-bundle') | map(attribute='mountPath') | list == ['/etc/suse-ai/ca']
+              - container.volumeMounts | selectattr('name', 'equalto', 'ca-bundle') | selectattr('subPath', 'defined') | list == []
+              - pod.metadata.annotations['suse.com/collector-ca-version'] == '77'
+              - pod.metadata.annotations['suse.com/collector-secret-versions'] == '12-34'
+              - "pod.spec.imagePullSecrets == [{'name': 'suse-ai-registry'}]"
+              - "rendered.stdout_lines | select('search', '^kind: ConfigMap') | list == []"
+            quiet: true
+          vars:
+            documents: "{{ rendered.stdout | from_yaml_all | select | list }}"
+            deployment: "{{ documents | selectattr('kind', 'equalto', 'Deployment') | first }}"
+            pod: "{{ deployment.spec.template }}"
+            container: "{{ pod.spec.containers | first }}"
+            env: "{{ container.env | selectattr('value', 'defined') | items2dict(key_name='name', value_name='value') }}"
+      always:
+        - name: Remove the scratch directory
+          ansible.builtin.file:
+            path: "{{ scratch.path }}"
+            state: absent
+          when: scratch.path is defined

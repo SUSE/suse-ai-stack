@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Minimal kubectl double for the role simulation. State lives in $FAKE_KUBE_STATE."""
+import base64
+import json
+import os
+import sys
+
+path = os.environ["FAKE_KUBE_STATE"]
+state = json.load(open(path)) if os.path.exists(path) else {}
+state.setdefault("objects", {})
+state.setdefault("version", 100)
+state.setdefault("writes", [])
+args = sys.argv[1:]
+
+
+def flag(*names):
+    for i, a in enumerate(args):
+        for n in names:
+            if a == n:
+                return args[i + 1]
+            if a.startswith(n + "="):
+                return a.split("=", 1)[1]
+    return None
+
+
+def save():
+    json.dump(state, open(path, "w"), indent=1, sort_keys=True)
+
+
+def bump(obj):
+    state["version"] += 1
+    obj["metadata"]["resourceVersion"] = str(state["version"])
+
+
+namespace = flag("--namespace", "-n")
+output = flag("-o")
+verb = args[0]
+
+if verb == "apply":
+    manifest = json.load(sys.stdin)
+    kind, meta = manifest["kind"], manifest["metadata"]
+    if kind == "Namespace":
+        print(f"namespace/{meta['name']} unchanged")
+        sys.exit(0)
+    manager = flag("--field-manager")
+    key = f"secret/{meta['namespace']}/{meta['name']}"
+    obj = state["objects"].get(key) or {"metadata": {"name": meta["name"], "namespace": meta["namespace"]}, "data": {}}
+    before = json.dumps(obj, sort_keys=True)
+    obj["metadata"].setdefault("annotations", {}).update(meta.get("annotations", {}))
+    obj.setdefault("data", {}).update(manifest.get("data", {}))
+    fields = {"f:data": {"f:" + k: {} for k in manifest.get("data", {})}}
+    managed = [m for m in obj["metadata"].get("managedFields", []) if m["manager"] != manager]
+    obj["metadata"]["managedFields"] = managed + [{"manager": manager, "operation": "Apply", "fieldsV1": fields}]
+    if json.dumps(obj, sort_keys=True) != before:
+        bump(obj)
+    state["objects"][key] = obj
+    state["writes"].append({"verb": "apply", "object": key, "keys": sorted(manifest.get("data", {}))})
+    save()
+    print(f"secret/{meta['name']} serverside-applied")
+elif verb == "patch":
+    key = f"secret/{namespace}/{args[2]}"
+    obj = state["objects"][key]
+    patch = json.load(sys.stdin)
+    before = dict(obj["data"])
+    obj["data"].update(patch["data"])
+    if obj["data"] == before:
+        print(f"secret/{args[2]} patched (no change)")
+    else:
+        bump(obj)
+        state["writes"].append({"verb": "patch", "object": key, "keys": sorted(patch["data"])})
+        save()
+        print(f"secret/{args[2]} patched")
+elif verb == "get":
+    obj = state["objects"].get(f"{args[1]}/{namespace}/{args[2]}")
+    if obj is None:
+        if "--ignore-not-found" in args:
+            sys.exit(0)
+        print(f'Error from server (NotFound): {args[1]}s "{args[2]}" not found', file=sys.stderr)
+        sys.exit(1)
+    if output == "json":
+        if "--show-managed-fields" not in args:
+            obj["metadata"].pop("managedFields", None)
+        print(json.dumps(obj))
+    elif output == "name":
+        print(f"{args[1]}/{args[2]}")
+    elif output == "jsonpath={.metadata.resourceVersion}":
+        print(obj["metadata"]["resourceVersion"], end="")
+    elif output.startswith("go-template=") and "range $key" in output:
+        print("\n".join(sorted(obj.get("data", {}))))
+    else:
+        sys.exit(f"unsupported output {output}")
+else:
+    sys.exit(f"unsupported kubectl call {args}")

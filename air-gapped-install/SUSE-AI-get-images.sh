@@ -24,6 +24,9 @@ EOF
 
 CHARTS_FILE="charts.txt"
 helm_chart_archive=""
+# Match roles/opentelemetry-collector/defaults/main.yml. Its tests/values.yml checks both values.
+collector_image="registry.suse.com/ai/containers/suse/suse-ai-opentelemetry-collector:0.165.0"
+collector_chart="opentelemetry-collector-0.178.3.tgz"
 
 function getCharts() {
   mkdir -p "charts"
@@ -104,6 +107,11 @@ function listImages() {
     # Prevent '*' from expanding literally if the directory is empty
     [ -f "$chart" ] || continue
 
+    # The Stack selects the SUSE distribution through its Helm values.
+    if [[ "$chart" == "$collector_chart" ]]; then
+      unique_images_map["$collector_image"]=1
+    fi
+
     echo -e "${GREEN}Evaluating ${chart} via helm template...${NO_COLOR}"
 
     render_args=(--set global.demoMode=true)
@@ -149,8 +157,6 @@ function listImages() {
 
   # Add MLflow to the list which does not come with a helm-chart
   images+=("dp.apps.rancher.io/containers/mlflow:2.22.0")
-  # Add OpenTelemetry collector
-  images+=("otel/opentelemetry-collector-k8s")
 }
 
 function pullImages() {
@@ -184,6 +190,10 @@ function pullImages() {
 
     # Final check if all retries were exhausted
     if [[ "$success" == false ]]; then
+      if [[ "$image" == "$collector_image" ]]; then
+        echo "Cannot build the offline bundle without the selected SUSE AI Collector image." >&2
+        return 1
+      fi
       echo -e "${RED}Final failure. Could not pull ${image} after ${MAX_RETRIES} attempts. Skipping.${NO_COLOR}"
     fi
   done
@@ -212,5 +222,5 @@ function saveImageFile() {
 }
 
 listImages
-pullImages
+pullImages || exit 1
 saveImageFile
