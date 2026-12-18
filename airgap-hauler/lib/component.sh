@@ -165,6 +165,16 @@ image_store_ref() {
   fi
 }
 
+# exclude_patterns <component dir>: extended regular expressions, one per line, for images that must
+# not be mirrored. Sources: <component dir>/exclude-images.txt (comments allowed), and the
+# EXCLUDE_IMAGES setting / --exclude-image option (patterns separated by spaces or newlines).
+exclude_patterns() {
+  local dir="$1"
+  { [[ ! -f "${dir}/exclude-images.txt" ]] || sed -e 's/#.*//' "${dir}/exclude-images.txt"
+    printf '%s\n' "${EXCLUDE_IMAGES:-}" | tr -s '[:space:]' '\n'
+  } | sed -E -e 's/^[[:space:]]+//' -e 's/[[:space:]]+$//' -e '/^$/d'
+}
+
 # Prints a reason and returns 1 if <ref> is not a usable, pinned reference.
 validate_image_ref() {
   local ref="$1" last
@@ -296,7 +306,16 @@ _finalize_component() {
         done
         vfiles=("${vfiles[@]/%/.discover}")
       fi
-      discover_images "${tgz}" "${vfiles[@]}" >> "${state}/images.lst"
+      local found origin img
+      found="$(discover_images "${tgz}" "${vfiles[@]}")"
+      [[ -z "${found}" ]] || printf '%s\n' "${found}" >> "${state}/images.lst"
+      # Provenance, so a missing image can be traced to the chart / blueprint values that name it.
+      origin="chart ${name} ${version}"
+      [[ -z "${values}" ]] || origin+=", values ${values%%,*}"
+      origin="${origin/${COMPONENT_OUT}\/values\//}"
+      while IFS= read -r img; do
+        [[ -z "${img}" ]] || printf '%s\t%s\n' "$(canonical_image "${img}")" "${origin}" >> "${COMPONENT_OUT}/image-sources.tsv"
+      done <<<"${found}"
       for vf in "${vfiles[@]}"; do rm -f "${vf}"; done
     done < <(sort -u "${state}/charts.tsv")
   fi
@@ -305,14 +324,15 @@ _finalize_component() {
   local ref reason
   : > "${COMPONENT_OUT}/images.lst"
   : > "${COMPONENT_OUT}/images.rejected"
+  exclude_patterns "${COMPONENT_DIR}" > "${COMPONENT_OUT}/.state/exclude-patterns"
   # Canonical spelling (host/path:tag, docker.io for short names), so the same image
   # is never listed twice under different names: Hauler's rewrite cannot find an image
   # again once it has been renamed.
   sort -u "${state}/images.lst" | sed '/^$/d' | while IFS= read -r ref; do ref="$(canonical_image "${ref}")"; printf '%s\n' "${ref}"; done \
     | sort -u | while IFS= read -r ref; do
-    if [[ -f "${COMPONENT_DIR}/exclude-images.txt" ]] \
-        && grep -qE -f <(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "${COMPONENT_DIR}/exclude-images.txt") <<<"${ref}"; then
-      printf '%s\t%s\n' "${ref}" "excluded by exclude-images.txt" >> "${COMPONENT_OUT}/images.rejected"
+    if [[ -s "${COMPONENT_OUT}/.state/exclude-patterns" ]] \
+        && grep -qE -f "${COMPONENT_OUT}/.state/exclude-patterns" <<<"${ref}"; then
+      printf '%s\t%s\n' "${ref}" "excluded by exclude-images.txt or --exclude-image" >> "${COMPONENT_OUT}/images.rejected"
       continue
     fi
     if reason="$(validate_image_ref "${ref}")"; then
@@ -325,6 +345,11 @@ _finalize_component() {
   unexpected="$(grep -vc $'\texcluded by' "${COMPONENT_OUT}/images.rejected" || true)"
   if ((unexpected > 0)); then
     warn "${COMPONENT_NAME}: ${unexpected} image reference(s) rejected, see ${COMPONENT_OUT#"${AIRGAP_ROOT}/"}/images.rejected"
+  fi
+  local excluded
+  excluded="$(grep -c $'\texcluded by' "${COMPONENT_OUT}/images.rejected" || true)"
+  if ((excluded > 0)); then
+    log "${COMPONENT_NAME}: ${excluded} image(s) skipped by an exclusion (listed in images.rejected)"
   fi
   write_images_manifest
 

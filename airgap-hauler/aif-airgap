@@ -57,6 +57,8 @@ Global options
       --aif-version <v>      AIF version (default: 2.4.0)
       --platform <os/arch>   Image platform (default: linux/amd64)
       --config <file>        Config file (default: ./airgap.conf if present)
+      --exclude-image <re>   Do not mirror images matching this extended regular expression
+                             (repeatable; also EXCLUDE_IMAGES in airgap.conf)
   -h, --help
 
 Typical flow
@@ -152,8 +154,16 @@ cmd_render() {
     # shellcheck disable=SC2207
     logins+=($(component_meta "${AIRGAP_ROOT}/components/${c}" REGISTRY_LOGINS || true))
   done
-  if ((${#logins[@]})); then
-    log "these components need credentials for: $(printf '%s\n' "${logins[@]}" | sort -u | tr '\n' ' ')(use './aif-airgap login')"
+  local registry missing=()
+  while IFS= read -r registry; do
+    [[ -z "${registry}" ]] || registry_has_login "${registry}" || missing+=("${registry}")
+  done < <(printf '%s\n' "${logins[@]:-}" | sort -u)
+  if ((${#missing[@]})); then
+    warn "no stored login for: ${missing[*]}"
+    warn "if a registry needs one, log in first (password from stdin, so it stays out of your shell history):"
+    for registry in "${missing[@]}"; do
+      warn "    ./aif-airgap login ${registry} -u <user> --password-stdin"
+    done
   fi
 
   mkdir -p "${BUILD_DIR}/components" "${CACHE_DIR}"
@@ -198,6 +208,31 @@ write_upstream_registries() {
   printf '%s\n' "${dups}" | sed '/^$/d' > "${BUILD_DIR}/mirror-collisions.txt"
 }
 
+# sync_manifest <manifest>: `hauler store sync` that survives registry rate limits.
+# Application Collection answers HTTP 429 when many images are pulled in parallel. The sync is
+# resumable, so on a 429: wait, switch to one download at a time, run it again.
+# Uses SYNC_ARGS (array) from cmd_build. The last attempt's output stays in sync.attempt.log.
+sync_manifest() {
+  local manifest="$1" h attempt=1 max=4 jobs="${SYNC_CONCURRENCY}" attempt_log="${BUILD_DIR}/sync.attempt.log" wait
+  h="$(hauler_bin)"
+  while :; do
+    if "${h}" store sync -s "${STORE_DIR}" -f "${manifest}" --platform "${PLATFORM}" -j "${jobs}" "${SYNC_ARGS[@]}" 2>&1 | tee "${attempt_log}"; then
+      cat "${attempt_log}" >> "${BUILD_DIR}/sync.log"
+      return 0
+    fi
+    cat "${attempt_log}" >> "${BUILD_DIR}/sync.log"
+    if grep -q '429 Too Many Requests' "${attempt_log}" && ((attempt < max)); then
+      wait=$((30 * attempt))
+      warn "the registry is rate-limiting (HTTP 429). Waiting ${wait}s, then continuing with one download at a time (attempt $((attempt + 1)) of ${max}); finished downloads are kept."
+      sleep "${wait}"
+      jobs=1
+      attempt=$((attempt + 1))
+      continue
+    fi
+    return 1
+  done
+}
+
 cmd_build() {
   local clean=false
   NO_ARCHIVE=false
@@ -209,20 +244,26 @@ cmd_build() {
     esac
   done
   cmd_render
-  local h; h="$(hauler_bin)"
+  hauler_bin >/dev/null
   if ${clean}; then
     log "removing existing store ${STORE_DIR}"
     rm -rf "${STORE_DIR:?}"
   fi
-  local comps c m args=()
+  local comps c m
+  SYNC_ARGS=()
   mapfile -t comps < "${BUILD_DIR}/components.txt"
 
-  [[ "${EXCLUDE_EXTRAS}" == "true" ]] && args+=(--exclude-extras)
+  [[ "${EXCLUDE_EXTRAS}" == "true" ]] && SYNC_ARGS+=(--exclude-extras)
+  : > "${BUILD_DIR}/sync.log"
   for c in "${comps[@]}"; do
     for m in "${BUILD_DIR}/components/${c}"/hauler/*.yaml; do
       [[ -e "${m}" ]] || continue
       log "hauler store sync ${m#"${AIRGAP_ROOT}/"}"
-      "${h}" store sync -s "${STORE_DIR}" -f "${m}" --platform "${PLATFORM}" "${args[@]}"
+      if ! sync_manifest "${m}"; then
+        printf '\n' >&2
+        explain_sync_failure "${BUILD_DIR}/sync.attempt.log" "${BUILD_DIR}" || warn "see the output above (also in ${BUILD_DIR#"${AIRGAP_ROOT}/"}/sync.log)"
+        die "hauler store sync failed for ${m#"${AIRGAP_ROOT}/"}"
+      fi
     done
   done
   check_store
@@ -310,12 +351,30 @@ cmd_load() {
     mapfile -t files < <(ls "${AIRGAP_ROOT}"/haul/*.tar.zst "${AIRGAP_ROOT}"/haul/*.tar.zst_0 2>/dev/null || true)
   fi
   ((${#files[@]})) || die "no haul found in haul/; pass the file(s) explicitly"
-  local f
+  local f total=0 size archive
   for f in "${files[@]}"; do
-    log "loading ${f}"
+    # A chunked haul is loaded via its first chunk but needs all chunks.
+    for size in $(stat -c %s "${f%_0}"* 2>/dev/null); do total=$((total + size)); done
+  done
+  # Loading unpacks the haul once into a temporary directory and then writes the store: two copies.
+  # (Same disk: both need to fit. Different disks: each needs room for one copy.)
+  if [[ "$(fs_id "${TMPDIR}")" == "$(fs_id "${STORE_DIR}")" ]]; then
+    require_free_space "${STORE_DIR}" $((total * 21 / 10)) "loading this haul (temporary copy + store)"
+  else
+    require_free_space "${STORE_DIR}" $((total * 105 / 100)) "the store"
+    require_free_space "${TMPDIR}" $((total * 105 / 100)) "unpacking the haul"
+  fi
+  rm -rf "${TMPDIR:?}"/hauler* 2>/dev/null || true   # leftovers of an earlier, failed load
+  for f in "${files[@]}"; do
+    log "loading ${f} (temporary data in ${TMPDIR})"
     hauler store load -s "${STORE_DIR}" --filename "${f}"
   done
+  rm -rf "${TMPDIR:?}"/hauler* 2>/dev/null || true
   ok "store ready at ${STORE_DIR}"
+  archive="${AIRGAP_ROOT%/}.tar"
+  if [[ -f "${archive}" ]]; then
+    log "the transferred archive ${archive} ($(gb "$(stat -c %s "${archive}")")) is no longer needed; 'rm ${archive}' frees that space"
+  fi
 }
 
 cmd_certs() {
@@ -542,7 +601,7 @@ cmd_info() { hauler store info -s "${STORE_DIR}"; }
 # Main
 # ---------------------------------------------------------------------------
 main() {
-  local config="" cmd="" opt_components="" opt_version="" opt_platform=""
+  local config="" cmd="" opt_components="" opt_version="" opt_platform="" opt_exclude=""
   local rest=()
   while (($#)); do
     case "$1" in
@@ -550,6 +609,7 @@ main() {
       --aif-version)   opt_version="$2"; shift 2 ;;
       --platform)      opt_platform="$2"; shift 2 ;;
       --config)        config="$2"; shift 2 ;;
+      --exclude-image) [[ $# -ge 2 ]] || die "--exclude-image needs a pattern"; opt_exclude+="${opt_exclude:+$'\n'}$2"; shift 2 ;;
       -h|--help|help)  usage; exit 0 ;;
       *)
         if [[ -z "${cmd}" ]]; then cmd="$1"; else rest+=("$1"); fi
@@ -569,6 +629,8 @@ main() {
     source "${build_info}"
   fi
   load_defaults
+  mkdir -p "${TMPDIR}"
+  if [[ -n "${opt_exclude}" ]]; then export EXCLUDE_IMAGES="${EXCLUDE_IMAGES:+${EXCLUDE_IMAGES}$'\n'}${opt_exclude}"; fi
 
   case "${cmd}" in
     components) cmd_components ;;

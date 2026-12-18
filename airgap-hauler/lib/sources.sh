@@ -49,8 +49,17 @@ pull_chart() {
     case "${url}" in
       oci://*) helm pull "${url}/${name}" --version "${version}" -d "${dir}" >/dev/null 2>"${dir}/.err" ;;
       *)       helm pull "${name}" --repo "${url}" --version "${version}" -d "${dir}" >/dev/null 2>"${dir}/.err" ;;
-    esac || die "helm pull ${alias}/${name}:${version} failed: $(cat "${dir}/.err")
-       (registries that need credentials: run './aif-airgap login <registry>' first)"
+    esac || {
+      local reason hint=""
+      reason="$(cat "${dir}/.err")"
+      if [[ "${url}" == oci://* ]] && grep -qiE 'credential|unauthori[sz]ed|401|denied|authenticat' <<<"${reason}"; then
+        local registry="${url#oci://}"; registry="${registry%%/*}"
+        hint="
+       ${registry} needs a login. Log in first (password from stdin, so it stays out of your shell history):
+           ./aif-airgap login ${registry} -u <user> --password-stdin"
+      fi
+      die "helm pull ${alias}/${name}:${version} failed: ${reason}${hint}"
+    }
     tgz="$(ls "${dir}/${name}-${version}.tgz" "${dir}/${name}-${version#v}.tgz" 2>/dev/null | head -n1)"
   fi
   printf '%s' "${tgz}"

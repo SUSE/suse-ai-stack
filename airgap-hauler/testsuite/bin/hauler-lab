@@ -31,6 +31,8 @@ suffix="${AIF_AIRGAP_RESOURCE_SUFFIX:-hlag}"
 
 # shellcheck disable=SC1091
 source "${suite_dir}/lib/source-logins.sh"
+# shellcheck disable=SC1091
+source "${suite_dir}/lib/manual.sh"
 
 log()  { printf '\e[34m==>\e[0m %s\n' "$*" >&2; }
 ok()   { printf '\e[32m ok\e[0m %s\n' "$*" >&2; }
@@ -48,6 +50,16 @@ Without AWS (free):
   prepare            Create/update the lab worktree and install the payload shim
   worktree           Print the worktree path
   controller-cidr    Compare your public IP with the SSH source the lab allows (read-only)
+
+Manual test environment (billable, about 0.6 USD/hour with Rancher, 0.3 without):
+  manual             create a connected host, an air-gapped host and a Rancher host (RKE2 + Rancher, cut
+                     off from the internet) with aif-airgap ready; prints how to log in, how to transfer the
+                     bundle, how to reach Rancher and how to destroy everything. --no-rancher: two hosts only
+  manual status      print those commands again
+  manual login       log the connected host into the source registries (credentials from extra_vars.yml)
+  manual rancher-reset  replace the Rancher host with a new instance (the way out of a failed Rancher install)
+  manual plan        show what would be created (read-only)
+  manual destroy     remove everything 'manual' created
 
 With AWS (billable, resumable, same flags as setup_airgap_lab.sh):
   run [--skip-offline]      prepare, check, then provision and qualify the lab
@@ -197,6 +209,8 @@ preflight() {
 # check_aws_credentials: fail early (before downloads, the 6 GB export or any provisioning) when
 # the credentials in extra_vars.yml are expired or invalid. Read-only STS call, no resources.
 check_aws_credentials() {
+  # $1: "create" (default, nothing exists yet) or "destroy" (resources may be running and billing)
+  local context="${1:-create}"
   [[ "${HAULER_LAB_SKIP_AWS_CHECK:-false}" != true ]] || return 0
   local result status=0
   result="$(AWS_ACCESS_KEY_ID="$(yq -r '.aws_access_key // ""' "${base_vars}")" \
@@ -206,9 +220,15 @@ check_aws_credentials() {
             python3 -I "${suite_dir}/lib/aws-sts-check.py" 2>&1)" || status=$?
   case "${status}" in
     0) ok "AWS credentials accepted (${result})" ;;
-    1) die "AWS rejected the credentials in ${base_vars}: ${result}
+    1) if [[ "${context}" == destroy ]]; then
+         die "AWS rejected the credentials in ${base_vars}: ${result}
+       The resources are NOT removed and keep running (and billing) until you destroy them.
+       Refresh aws_access_key, aws_secret_key and aws_session_token in that file and run the command again."
+       else
+         die "AWS rejected the credentials in ${base_vars}: ${result}
        Temporary (ASIA...) credentials expire after a few hours: refresh aws_access_key, aws_secret_key
-       and aws_session_token in that file and run the command again. Nothing has been created." ;;
+       and aws_session_token in that file and run the command again. Nothing has been created."
+       fi ;;
     *) warn "could not verify the AWS credentials (${result}); continuing" ;;
   esac
 }
@@ -303,7 +323,13 @@ cmd_run() {
 cmd_destroy() {
   # Without valid credentials the AWS resources cannot be removed and keep billing: say so clearly.
   [[ -f "${base_vars}" ]] || die "AWS configuration not found: ${base_vars}"
-  check_aws_credentials
+  # Nothing tracked in this workspace's state: the lab was never created or is already destroyed.
+  local state="${worktree}/roles/vm/terraform/terraform.tfstate.d/${workspace}/terraform.tfstate"
+  if [[ "$#" -eq 0 ]] && { [[ ! -f "${state}" ]] || [[ "$(jq '[.resources[]?] | length' "${state}")" == 0 ]]; }; then
+    ok "no AWS resources tracked for workspace ${workspace}: nothing to destroy (the manual environment is removed with 'hauler-lab manual destroy')"
+    return 0
+  fi
+  check_aws_credentials destroy
   in_lab destroy_airgap_lab.sh "$@"
   # The hosts are gone: the files that describe them must not leak into the next lab.
   local gen="${worktree}/airgap-lab/generated" ts
@@ -339,6 +365,7 @@ case "${cmd}" in
   selftest)  cmd_selftest "$@" ;;
   prepare)   cmd_prepare ;;
   worktree)  printf '%s\n' "${worktree}" ;;
+  manual)    cmd_manual "$@" ;;
   controller-cidr) controller_cidr_check ;;
   inventory-stale) stale_inventory "$@" ;;
   run)       cmd_run "$@" ;;

@@ -9,3 +9,4 @@
 /.docker/
 /testsuite/work/
 /testsuite/hauler-lab.conf
+/.tmp/

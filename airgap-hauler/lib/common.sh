@@ -43,6 +43,17 @@ load_defaults() {
   : "${PLATFORM:=linux/amd64}"
   : "${COMPONENTS:=}"            # empty = all components with DEFAULT=true
   : "${EXCLUDE_EXTRAS:=false}"   # true = skip cosign signatures/SBOMs/attestations
+  # Artifacts downloaded in parallel. Hauler's default is 5 (plus up to 16 blob writers), which gets
+  # rate-limited (HTTP 429) by Application Collection. 1 = one at a time.
+  : "${SYNC_CONCURRENCY:=3}"
+  # Image references (extended regular expressions, separated by spaces or newlines) that are not
+  # mirrored, for every component. Also settable with the global option --exclude-image.
+  : "${EXCLUDE_IMAGES:=}"
+  # Hauler unpacks a haul into a temporary directory first. The OS default, /tmp, is often a RAM disk
+  # (Amazon Linux: a few GB) that a multi-GB haul cannot fit into. Keep temporary data on the same disk
+  # as the toolkit. TMPDIR is what Hauler (a Go program) and the other tools honour.
+  : "${AIF_TMPDIR:=${AIRGAP_ROOT}/.tmp}"
+  export TMPDIR="${AIF_TMPDIR}"
   : "${CHUNK_SIZE:=}"            # e.g. 4G to split the haul for removable media
   : "${HAUL_NAME:=aif-airgap-${AIF_VERSION}}"
 
@@ -78,7 +89,7 @@ load_defaults() {
   TARGET_ARCH="${TARGET_ARCH%%/*}"
 
   export AIF_VERSION AIF_RELEASE_MANIFEST_IMAGE AIF_OPERATOR_CHART AIF_UI_CHART \
-    HAULER_VERSION HELM_VERSION PLATFORM COMPONENTS EXCLUDE_EXTRAS CHUNK_SIZE HAUL_NAME \
+    HAULER_VERSION HELM_VERSION PLATFORM COMPONENTS EXCLUDE_EXTRAS SYNC_CONCURRENCY EXCLUDE_IMAGES AIF_TMPDIR CHUNK_SIZE HAUL_NAME \
     MIRROR_LAYOUT IMAGE_PREFIX REPOSITORIES_CONF BUILD_DIR STORE_DIR DIST_DIR CACHE_DIR OUT_DIR TARGET_OS TARGET_ARCH AIRGAP_ROOT
 }
 
@@ -228,3 +239,33 @@ render_airgap_template() {
 
 # Split a comma/space separated list into one item per line.
 split_list() { tr ', ' '\n\n' <<<"$*" | sed '/^$/d'; }
+
+# ---------------------------------------------------------------------------
+# Disk space
+# ---------------------------------------------------------------------------
+# free_bytes <path>: bytes available on the filesystem that holds <path> (or its nearest existing parent).
+free_bytes() {
+  local p="$1"
+  while [[ ! -e "${p}" ]]; do p="$(dirname "${p}")"; done
+  df --output=avail -B1 "${p}" | tail -n1 | tr -d ' '
+}
+
+# fs_id <path>: identifies the filesystem (device) of <path> or its nearest existing parent.
+fs_id() {
+  local p="$1"
+  while [[ ! -e "${p}" ]]; do p="$(dirname "${p}")"; done
+  stat -c %d "${p}"
+}
+
+# gb <bytes> -> "12.3 GB"
+gb() { awk -v b="$1" 'BEGIN { printf "%.1f GB", b / 1073741824 }'; }
+
+# require_free_space <path> <bytes> <what>: dies with a readable message when <path>'s filesystem has
+# less than <bytes> available. <what> completes "needs about N GB free to ...".
+require_free_space() {
+  local path="$1" need="$2" what="$3" have
+  have="$(free_bytes "${path}")"
+  if ((have < need)); then
+    die "not enough disk space: ${what} needs about $(gb "${need}") free on the disk of ${path}, but only $(gb "${have}") is available."
+  fi
+}

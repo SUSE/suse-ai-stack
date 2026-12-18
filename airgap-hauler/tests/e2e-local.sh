@@ -71,6 +71,16 @@ check "UI extension chart is pulled from aif-system" \
   grep -q "^oci://localhost:${port}/aif-system/aif-ui$" <<<"${images}"
 check "install.sh is valid bash" bash -n "${OUT_DIR}/install.sh"
 
+echo "load the built bundle (real Hauler), as on the air-gapped host"
+bundle_dir="$(find "${DIST_DIR}" -mindepth 1 -maxdepth 1 -type d | head -n1)"
+loaded="${work}/loaded-store"
+( cd "${bundle_dir}" && env -u STORE_DIR -u BUILD_DIR -u DIST_DIR -u OUT_DIR STORE_DIR="${loaded}" ./aif-airgap load ) >"${work}/load.log" 2>&1 \
+  && { pass=$((pass+1)); echo "  ok   load succeeds from the bundle directory"; } \
+  || { fail=$((fail+1)); echo "  FAIL load succeeds from the bundle directory"; tail -8 "${work}/load.log"; }
+check "load: the images and charts are in the loaded store" bash -c "'${bundle_dir}/bin/hauler' store info -s '${loaded}' 2>/dev/null | grep -q 'aif-operator'"
+check "load: temporary data went into the toolkit's .tmp, not /tmp" grep -q "temporary data in ${bundle_dir}/.tmp" "${work}/load.log"
+check "load: no temporary leftovers remain"               bash -c "! ls '${bundle_dir}'/.tmp/hauler* >/dev/null 2>&1"
+
 echo "rebuild on an existing store, component without charts or files"
 (
   export BUILD_DIR="${work}/b2" STORE_DIR="${work}/s2" DIST_DIR="${work}/d2"

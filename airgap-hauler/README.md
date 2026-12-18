@@ -231,6 +231,27 @@ The guide also recommends the `SUSE-AI-get-images.sh` / `SUSE-AI-load-images.sh`
 scripts for SUSE AI images. This project covers the same ground for AIF and its
 blueprints, derived from the release instead of from static lists.
 
+## What `EXCLUDE_EXTRAS` skips
+
+With `EXCLUDE_EXTRAS=true` (Hauler's `--exclude-extras`) the build does not look for or store the artifacts that
+registries attach to an image next to it. Hauler classifies them as:
+
+| Kind | What it is | Where it lives in the registry |
+|---|---|---|
+| signatures (`sigs`) | cosign signature of the image: proof of who published it | tag `sha256-<image digest>.sig` |
+| attestations (`atts`) | in-toto / SLSA statements, for example build provenance | tag `sha256-<image digest>.att` |
+| SBOMs (`sboms`) | the image's software bill of materials | tag `sha256-<image digest>.sbom` |
+| OCI referrers (`referrers`) | the same kind of artifacts in the newer OCI 1.1 style (cosign v3 bundles), found through the registry's referrers API | manifests that point at the image digest |
+
+The container image itself, its layers and the charts are **not** affected. The extras matter only if somebody
+verifies them later: `cosign verify` against the mirror, or an admission policy (Kyverno, Kubewarden, ...)
+that requires signed images in the air-gapped cluster. Running the workloads does not need them, and aif-airgap
+itself never reads them. Many images have none at all: the build still asks for each one.
+
+Measured in a real bundle (38 images, 6.5 GB: Rancher, AIF and helper images): 12 extras existed
+(2 signatures, 2 attestations, 8 referrers), together 9.8 MB, well under 1% of the data. The saving is therefore
+in *requests* (about three to four small lookups per image), not in size.
+
 ## Notes and limitations
 
 * **Partner Blueprints** (`github.com/suse/partner-blueprints`) are disabled.
@@ -257,6 +278,9 @@ blueprints, derived from the release instead of from static lists.
 | `helm pull … failed: unauthorized` during render | `./aif-airgap login <registry>` (logs in Helm and Hauler) |
 | `component X failed` | The error above it comes from the generator. Re-run `render -c X`. |
 | `images.rejected` warning | Review the file. Add real images via `images.txt`, known noise via `exclude-images.txt`. |
+| `load` fails with `no space left on device` while writing to `/tmp/hauler...` | Hauler unpacks the haul into a temporary directory first, and `/tmp` is often a RAM disk of a few GB. The toolkit now keeps temporary data in `<toolkit>/.tmp` (`AIF_TMPDIR` changes it) and checks the free disk space before it starts. Loading needs about **twice the haul's size** free on the disk; the transferred archive (`aif-airgap-*.tar`, the same size again) can be deleted once it is unpacked. With an older toolkit copy: `TMPDIR=$HOME/tmp ./aif-airgap load`. |
+| `build` shows `429 Too Many Requests` | The registry (Application Collection in particular) rate-limits parallel pulls. The build already pulls 3 artifacts at a time (`SYNC_CONCURRENCY`, Hauler's own default is 5) and, on a 429, waits and continues with one at a time, up to 4 attempts. If it still fails: run the same command again in a few minutes (finished downloads are kept, do not use `--clean`), or set `SYNC_CONCURRENCY=1` and `EXCLUDE_EXTRAS=true` (what that drops: see "What `EXCLUDE_EXTRAS` skips" below). |
+| `build` fails with `MANIFEST_UNKNOWN` for an image | The image or tag does not exist in the registry (the registry removed it, or a chart/blueprint pins a tag that never existed). The build now says which image and which chart or blueprint values name it. Fix the reference upstream, or skip the image: run the same command with `--exclude-image 'containers/vllm-openai:0\.19\.0$'` (repeatable; or `EXCLUDE_IMAGES` in `airgap.conf`, or one pattern per line in `components/<component>/exclude-images.txt`). The pull errors for *other* images that follow it (`context canceled`) are collateral of the first failure. |
 | `build` refuses: store contains artifacts … | A component was deselected: `build --clean` |
 | `configure`: unset variable(s) `AIRGAP_…` | Set it in `airgap.conf`/environment or with the matching flag |
 | Pods pull from the internet / `ImagePullBackOff` | `registries.yaml` missing on that node or RKE2 not restarted. Check the CA path. |
@@ -271,6 +295,7 @@ verification phases judge the aif-airgap output. Start with the free checks:
 ```bash
 testsuite/bin/hauler-lab selftest --e2e   # hook tests incl. a local export -> import round trip
 testsuite/bin/hauler-lab offline          # same images and charts as the lab expects?
+testsuite/bin/hauler-lab manual           # AWS: connected host, air-gapped host and a Rancher to install into, to try aif-airgap by hand
 ```
 
 ## Tests

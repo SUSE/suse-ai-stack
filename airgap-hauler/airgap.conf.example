@@ -19,6 +19,10 @@ PLATFORM=linux/amd64
 # Skip cosign signatures, attestations and SBOMs (smaller haul).
 # EXCLUDE_EXTRAS=true
 
+# Artifacts downloaded in parallel (default 3; Hauler's own default is 5). Lower it if a registry
+# answers "429 Too Many Requests"; 1 = one at a time. EXCLUDE_EXTRAS=true also reduces the request count.
+# SYNC_CONCURRENCY=3
+
 # --- Component settings -----------------------------------------------------
 
 # gpu-operator: precompiled driver images, one per GPU-node kernel flavour.
@@ -50,3 +54,7 @@ PLATFORM=linux/amd64
 # IMAGE_PREFIX=aif-images
 # REPOSITORIES_CONF=/path/to/repositories.conf
 # extra-images: EXTRA_IMAGES=registry.suse.com/bci/bci-busybox:15.7
+
+# Images that are not mirrored, for all components: extended regular expressions separated by spaces or
+# newlines (command line: --exclude-image <re>, repeatable). Example: a tag that no longer exists upstream.
+# EXCLUDE_IMAGES='containers/vllm-openai:0\.19\.0$'

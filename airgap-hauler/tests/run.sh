@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tests for the aif-airgap library. Offline by default; ONLINE=1 also runs
 # tests that pull the (public) aif-operator chart from ghcr.io.
+# shellcheck disable=SC2034  # the tests set variables that the sourced or eval-ed code under test reads
 set -euo pipefail
 
 AIRGAP_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,6 +26,12 @@ check() { # <description> <command...>
   else fail=$((fail + 1)); printf '  FAIL %s\n' "${desc}"; fi
 }
 not() { ! "$@"; }
+# fails_with <pattern> <command...>: the command must fail and its output must match the pattern.
+fails_with() {
+  local pattern="$1" out; shift
+  if out="$("$@" 2>&1)"; then echo "command succeeded unexpectedly"; return 1; fi
+  grep -qEi -- "${pattern}" <<<"${out}" || { echo "output does not match '${pattern}':"; echo "${out}" | tail -3; return 1; }
+}
 eq() { [[ "$1" == "$2" ]] || { echo "expected '$2', got '$1'" >&2; return 1; }; }
 
 echo "syntax"
@@ -141,6 +148,97 @@ env HAULER="${fakebin}/hauler" STORE_DIR="${TMP}/pub-store" AIRGAP_ROOT="${AIRGA
 check "publish: CA goes in via SSL_CERT_FILE"    grep -q "SSL_CERT_FILE=${TMP}/pub-ca.crt" "${FAKE_LOG}"
 check "publish: no unsupported --ca-file flag"   bash -c "! grep -q -- '--ca-file' '${FAKE_LOG}'"
 check "publish: copies to registry://harbor.test" grep -q 'registry://harbor.test' "${FAKE_LOG}"
+
+echo "rate-limit handling (fake hauler)"
+rl="${TMP}/rl"; mkdir -p "${rl}"
+cat > "${rl}/hauler" <<'FAKE'
+#!/usr/bin/env bash
+# behaviour: FAKE_MODE=once429 (first call is rate-limited), always429, broken, ok
+n=$(( $(cat "${FAKE_DIR}/n" 2>/dev/null || echo 0) + 1 )); echo "${n}" > "${FAKE_DIR}/n"
+printf 'call %s: %s\n' "${n}" "$*" >> "${FAKE_DIR}/calls"
+case "${FAKE_MODE}" in
+  once429) if ((n == 1)); then echo 'ERR GET https://dp.apps.rancher.io/v2/x: unexpected status code 429 Too Many Requests' >&2; exit 1; fi ;;
+  always429) echo 'ERR GET https://dp.apps.rancher.io/v2/x: unexpected status code 429 Too Many Requests' >&2; exit 1 ;;
+  broken) echo 'ERR something else entirely' >&2; exit 1 ;;
+esac
+echo 'INF processing completed successfully' >&2
+FAKE
+chmod +x "${rl}/hauler"
+eval "$(sed -n '/^sync_manifest() {/,/^}/p' "${AIRGAP_ROOT}/aif-airgap")"
+run_sync() { # <mode> -> runs sync_manifest against the fake; prints exit status
+  rm -f "${rl}/n" "${rl}/calls" "${rl}/sleeps"
+  (
+    export FAKE_DIR="${rl}" FAKE_MODE="$1"
+    # shellcheck disable=SC2034  # read by sync_manifest, which was eval'd from aif-airgap
+    BUILD_DIR="${rl}/b"; STORE_DIR="${rl}/s"; PLATFORM=linux/amd64; SYNC_CONCURRENCY=3; SYNC_ARGS=(--exclude-extras)
+    mkdir -p "${BUILD_DIR}"; : > "${BUILD_DIR}/sync.log"
+    hauler_bin() { echo "${rl}/hauler"; }; warn() { :; }; sleep() { echo "$1" >> "${rl}/sleeps"; }
+    sync_manifest "${rl}/m.yaml" >/dev/null 2>&1; echo $?
+  )
+}
+check "rate limit: a single 429 is survived"                  eq "$(run_sync once429)" 0
+check "rate limit: first attempt uses SYNC_CONCURRENCY (-j 3)" grep -q 'call 1:.* -j 3 ' "${rl}/calls"
+check "rate limit: the retry drops to one download (-j 1)"     grep -q 'call 2:.* -j 1 ' "${rl}/calls"
+check "rate limit: waited 30 s before the retry"               eq "$(cat "${rl}/sleeps")" 30
+check "rate limit: extra arguments are passed on"              grep -q 'call 2:.*--exclude-extras' "${rl}/calls"
+check "rate limit: persistent 429 gives up after 4 attempts"   eq "$(run_sync always429)" 1
+check "rate limit: ... having made exactly 4 calls"            eq "$(wc -l < "${rl}/calls")" 4
+check "rate limit: ... waiting 30, 60 and 90 seconds"          eq "$(tr '\n' ' ' < "${rl}/sleeps")" "30 60 90 "
+check "other failures are not retried"                         eq "$(run_sync broken)" 1
+check "... they fail after a single call, without waiting"     bash -c "[[ \$(wc -l < '${rl}/calls') == 1 && ! -s '${rl}/sleeps' ]]"
+check "success needs no retry"                                 eq "$(run_sync ok)" 0
+
+echo "sync failure explanation"
+sf="${TMP}/sf"; mkdir -p "${sf}/components/aif-blueprints"
+printf 'dp.apps.rancher.io/containers/vllm-openai:0.19.0\tchart vllm 0.1.10, values simple-chatbot-with-rag-vllm-1.0.0--0-vllm.yaml\n' > "${sf}/components/aif-blueprints/image-sources.tsv"
+cat > "${sf}/missing.log" <<'LOG'
+2026-12-16 12:16:39 ERR error (attempt 1/3)... fetching descriptor for "dp.apps.rancher.io/containers/vllm-openai:0.19.0": GET https://dp.apps.rancher.io/v2/containers/vllm-openai/manifests/0.19.0: MANIFEST_UNKNOWN: manifest unknown image=dp.apps.rancher.io/containers/vllm-openai:0.19.0
+2026-12-16 12:16:50 ERR error (attempt 1/3)... context canceled image=dp.apps.rancher.io/containers/vllm-openai:0.13.0-5.3
+Error: operation unsuccessful after 3 attempts: fetching descriptor for "dp.apps.rancher.io/containers/vllm-openai:0.19.0": GET https://dp.apps.rancher.io/v2/containers/vllm-openai/manifests/0.19.0: MANIFEST_UNKNOWN: manifest unknown
+LOG
+explained="$(explain_sync_failure "${sf}/missing.log" "${sf}" 2>&1)" && rc=0 || rc=$?
+check "explain: recognises a missing image"                eq "${rc}" 0
+check "explain: names the missing image"                   grep -q 'vllm-openai:0.19.0$' <<<"${explained}"
+check "explain: ignores the collateral 'context canceled' image" bash -c "! grep -q '0.13.0-5.3' <<<'${explained}'"
+check "explain: names the blueprint values that pin it"    grep -q 'simple-chatbot-with-rag-vllm-1.0.0' <<<"${explained}"
+check "explain: names the component to put the exclusion in" grep -q 'components/aif-blueprints/exclude-images.txt' <<<"${explained}"
+pattern="$(grep -oE "exclude-image '[^']+'" <<<"${explained}" | head -n1 | sed -E "s/^exclude-image '(.*)'$/\1/")"
+check "explain: the suggested pattern excludes exactly that image" bash -c "grep -qE '${pattern}' <<<'dp.apps.rancher.io/containers/vllm-openai:0.19.0' && ! grep -qE '${pattern}' <<<'dp.apps.rancher.io/containers/vllm-openai:0.19.0-5.20'"
+printf '2026 ERR error ... GET https://dp.apps.rancher.io/v2/x/manifests/1: UNAUTHORIZED: authentication required\n' > "${sf}/auth.log"
+check "explain: credential refusal points to login"        bash -c "source '${AIRGAP_ROOT}/lib/registry.sh'; explain_sync_failure '${sf}/auth.log' '${sf}' 2>&1 | grep -q 'aif-airgap login'"
+printf '%s\n' '2026-12-16 ERR error (attempt 3/3)... fetching descriptor for "dp.apps.rancher.io/containers/minio:1": GET https://dp.apps.rancher.io/v2/containers/minio/manifests/1: unexpected status code 429 Too Many Requests' > "${sf}/429.log"
+check "explain: rate limit is recognised and says what to do" bash -c "source '${AIRGAP_ROOT}/lib/registry.sh'; out=\$(explain_sync_failure '${sf}/429.log' '${sf}' 2>&1); grep -q 'rate-limiting' <<<\"\$out\" && grep -q 'SYNC_CONCURRENCY=1' <<<\"\$out\" && grep -q 'dp.apps.rancher.io' <<<\"\$out\""
+check "explain: a 429 is not reported as a missing image"   bash -c "source '${AIRGAP_ROOT}/lib/registry.sh'; ! explain_sync_failure '${sf}/429.log' '${sf}' 2>&1 | grep -q 'does not exist'"
+printf 'something unrelated broke\n' > "${sf}/other.log"
+check "explain: unknown failures are left to the raw log"  bash -c "source '${AIRGAP_ROOT}/lib/registry.sh'; ! explain_sync_failure '${sf}/other.log' '${sf}' >/dev/null 2>&1"
+
+echo "disk space and temp directory"
+check "tmp: temporary data goes next to the toolkit, not into /tmp" eq "$(env -u AIF_TMPDIR -u TMPDIR bash -c "AIRGAP_ROOT=/opt/tk; source '${AIRGAP_ROOT}/lib/common.sh'; load_defaults; echo \"\${TMPDIR}\"")" /opt/tk/.tmp
+check "tmp: AIF_TMPDIR overrides it"                          eq "$(bash -c "AIRGAP_ROOT=/opt/tk; AIF_TMPDIR=/big/disk; source '${AIRGAP_ROOT}/lib/common.sh'; load_defaults; echo \"\${TMPDIR}\"")" /big/disk
+check "disk: free_bytes returns a number for an existing path" bash -c "source '${AIRGAP_ROOT}/lib/common.sh'; [[ \$(free_bytes '${TMP}') =~ ^[0-9]+\$ ]]"
+check "disk: free_bytes works for a path that does not exist yet" bash -c "source '${AIRGAP_ROOT}/lib/common.sh'; [[ \$(free_bytes '${TMP}/not/yet/there') =~ ^[0-9]+\$ ]]"
+check "disk: a small requirement passes"                      bash -c "source '${AIRGAP_ROOT}/lib/common.sh'; require_free_space '${TMP}' 1024 'a test'"
+check "disk: an impossible requirement is refused, with numbers" fails_with 'needs about .* GB free .* only .* GB is available' bash -c "source '${AIRGAP_ROOT}/lib/common.sh'; require_free_space '${TMP}' 99999999999999999 'loading this haul'"
+check "disk: gb formats bytes"                                eq "$(bash -c "source '${AIRGAP_ROOT}/lib/common.sh'; gb 30064771072")" "28.0 GB"
+check "disk: fs_id is the same for a path and its parent"     eq "$(bash -c "source '${AIRGAP_ROOT}/lib/common.sh'; fs_id '${TMP}/x/y'")" "$(bash -c "source '${AIRGAP_ROOT}/lib/common.sh'; fs_id '${TMP}'")"
+
+echo "image exclusion"
+ex="${TMP}/ex"; mkdir -p "${ex}/comp"
+printf '# comment\nfrom-file\\.pattern$   # trailing comment\n\n' > "${ex}/comp/exclude-images.txt"
+check "exclusion: file patterns lose comments and blank lines" eq "$(exclude_patterns "${ex}/comp" | tr '\n' ' ')" 'from-file\.pattern$ '
+check "exclusion: EXCLUDE_IMAGES adds space- and newline-separated patterns" eq "$(EXCLUDE_IMAGES=$'a\\.b$ c\nd' exclude_patterns "${ex}/comp" | tr '\n' ' ')" 'from-file\.pattern$ a\.b$ c d '
+check "exclusion: nothing configured gives no patterns"       eq "$(exclude_patterns "${ex}/none" | wc -l)" 0
+run_render() { # <extra aif-airgap args...> -> images.lst of extra-images, offline
+  env -u HAULER BUILD_DIR="${ex}/b" CACHE_DIR="${TMP}/exc-cache" EXTRA_IMAGES='dp.apps.rancher.io/containers/vllm-openai:0.19.0,dp.apps.rancher.io/containers/vllm-openai:0.19.0-5.20,registry.suse.com/bci/bci-base:15.7' \
+    "${AIRGAP_ROOT}/aif-airgap" "$@" -c extra-images render >/dev/null 2>&1; cat "${ex}/b/components/extra-images/images.lst"
+}
+check "exclusion: no option, nothing skipped"                 eq "$(run_render | wc -l)" 3
+check "exclusion: --exclude-image skips exactly the matching image" eq "$(run_render --exclude-image 'containers/vllm-openai:0\.19\.0$' | tr '\n' ' ')" 'dp.apps.rancher.io/containers/vllm-openai:0.19.0-5.20 registry.suse.com/bci/bci-base:15.7 '
+check "exclusion: ... and records why"                        grep -q 'vllm-openai:0.19.0	excluded by' "${ex}/b/components/extra-images/images.rejected"
+check "exclusion: the option can be repeated"                 eq "$(run_render --exclude-image 'bci-base' --exclude-image '0\.19\.0$' | tr '\n' ' ')" 'dp.apps.rancher.io/containers/vllm-openai:0.19.0-5.20 '
+check "exclusion: --exclude-image needs a pattern"            fails_with 'needs a pattern' env -u HAULER "${AIRGAP_ROOT}/aif-airgap" --exclude-image
+explained_flag="$(explain_sync_failure "${sf}/missing.log" "${sf}" 2>&1 | grep -F -e "--exclude-image 'containers/vllm-openai:0\.19\.0\$'" || true)"
+check "exclusion: the explanation suggests the option"        test -n "${explained_flag}"
 
 echo "configure (fixture build)"
 fx="${TMP}/fx"; mkdir -p "${fx}/build/components/demo/values" "${fx}/ca"
