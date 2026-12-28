@@ -2,8 +2,8 @@
 
 - [Overview](#overview)
 - [Prerequisites](#prerequisites)
-- [How Setup The Virtualized Private AI Stack](#setup_howto)
-- [How Cleanup/Destroy The Virtualized Private AI Stack](#setup_howto_cleanup)
+- [How To Set Up The Virtualized Private AI Stack](#setup_howto)
+- [How To Clean Up/Destroy The Virtualized Private AI Stack](#setup_howto_cleanup)
 - [Additional Notes: AWS Resources Provisioned](#aws_resources)
 
 # Overview <a name="overview" />
@@ -11,19 +11,19 @@
 Lightweight virtualized private AI stack intended for demo and development
 purposes.
 
-The instructions on this document are for setting it on [AWS][aws].
+The instructions on this document are for setting it up on [AWS][aws].
 
 > **_WARNING:_** Resources running on [AWS][aws] cost money. Since we are using
 > enterprise GPU nodes, they can be relatively expensive. (i.e. $1.00/hour).
-> Therefore, please cleanup/destroy the resources after are done for the day so
+> Therefore, please cleanup/destroy the resources after you are done for the day so
 > the node doesn't sit idle for the night.
 
 # Prerequisites <a name="prerequisites" />
 
-* An AWS account which allow you to have access to the SLE Micro AMIs
+* An AWS account which allows you to have access to the SLE Micro AMIs
   in the LTD geo location (image that has a EU/UK based tax authority).
   This should be your default account for the SUSE Cloud Solutions
-  orgranization.
+  organization.
 * Ansible >= 2.16 The environments were tested with ansible-core 2.16.7.
 * Install the required Ansible modules in `requirements.yml`, after
   installing Ansible from above.
@@ -40,10 +40,10 @@ The instructions on this document are for setting it on [AWS][aws].
   stable (GA) versions are considered; set `suse_ai_factory.devel: true` to also
   consider pre-release versions.
 
-# How Setup The Virtualized Private AI Stack <a name="setup_howto">
+# How To Set Up The Virtualized Private AI Stack <a name="setup_howto">
 
 1. Copy `extra_vars.yml.aws.example` to `extra_vars.yml`.
-2. Fill in the reqired configurations. Make sure `aws_ssh_public_key`
+2. Fill in the required configurations. Make sure `aws_ssh_public_key`
    in `extra_vars.yml` has *your SSH key* so you can SSH into the EC2 node
    without password. For example:
 
@@ -55,7 +55,7 @@ The instructions on this document are for setting it on [AWS][aws].
 
 By default, we create a management RKE2 cluster where all the services including the AI workloads are deployed and suse observability components are deployed when enable_suse_observability is true. When enable_suse_observability is true, it will need at least 2 instances in the cluster of 2xlarge to handle the workload.
 
-However if you want to seperate deploying AI workload onto its own RKE2 cluster and observability into its own RKE2 cluster, you can update the extra_vars.yml file to add these cluster definitions in addition to the ```cluster:``` section as in extra_vars.yml.aws.example which is the main cluster used for deploying rancher.
+However if you want to separate deploying AI workload onto its own RKE2 cluster and observability into its own RKE2 cluster, you can update the extra_vars.yml file to add these cluster definitions in addition to the ```cluster:``` section as in extra_vars.yml.aws.example which is the main cluster used for deploying rancher.
 
 
 ```
@@ -95,10 +95,10 @@ suse_observability_cluster:
 ```
 
 We support deploying using SLE-Micro and SLES based EC2 instances.
-As a guidance, following scenarios has been validated. 
+As guidance, the following scenarios have been validated. 
 Based on the image_arch chosen, update the product sle_micro_registration_code and sles_registration_code.
 Instance types configured for a specific arch should be supported in the chosen AWS region.
-For example, the instance types mentioned in the table below is supported in us-west-2 region.
+For example, the instance types mentioned in the table below are supported in us-west-2 region.
 Not all instance types in this table are supported in other AWS regions. 
 You can check by running ```aws ec2 describe-instance-type-offerings --region <REGION>```
 
@@ -150,7 +150,7 @@ Note: arm based deployments are not supported when enable_suse_observability is 
 > **_NOTE:_** You can also get the public IP from the [AWS Console][aws-console]
 > Your master cp instance name should be "<your SUSE username>-dev-mgmt-cp0" for the mgmt cluster.
 > Your master cp instance name should be "<your SUSE username>-dev-ai-cp0" for the suse-ai-cluster when configured to deploy into its own cluster.
-> Your master cp instance name should be "<your SUSE username>-dev-observability-cp0" for the suse-ai-cluster when configured to deploy into its own cluster.
+> Your master cp instance name should be "<your SUSE username>-dev-observability-cp0" for the suse-observability-cluster when configured to deploy into its own cluster.
 6. Update your local `/etc/hosts` file with the public IP of your instance based on the instructions displayed when the `setup_private_ai_stack.sh` completes.
    For example: instructions look like:
    ```
@@ -162,7 +162,7 @@ Note: arm based deployments are not supported when enable_suse_observability is 
    "To access suse-observability, point your browser to https://suse-observability and login with user=admin and password=MldDMgj2eRHPUXMT"
    ```
 
-   You /etc/hosts file should look like:
+   Your /etc/hosts file should look like:
 ```console
   35.87.100.210 mgmt-rancher suse-rancher.demo
   35.87.100.210 suse-ai suse-ollama-webui
@@ -172,22 +172,22 @@ Note: arm based deployments are not supported when enable_suse_observability is 
    need to manually create the DNS entry every time we create the Private AI
    stack.
 6. Point your browser to `https://<open_webui_hostname>` to access the WebUI,
-   where `open_webui_hostname` is default to `suse-ollama-webui`. Login
+   where `open_webui_hostname` defaults to `suse-ollama-webui`. Login
    using the `admin` account specified in your `extra_vars.yml`. Also, the
    Rancher is accessible by pointing your browser to https://suse-rancher.demo, using
    the admin user and bootstrap password "rancher".
    Longhorn UI is accessible at http://suse-longhorn and the credentials to login is admin/longhorn.
-   SUSE Observvability is accessible at `https://<suse_observability_hostname>` and the credentials are available in your EC2 instance (baseConfig_values.yaml).
+   SUSE Observability is accessible at `https://<suse_observability_hostname>` and the credentials are available in your EC2 instance (baseConfig_values.yaml).
 7. Start asking AI interesting questions at the bottom text box.
 8. You may also ssh into the VM via `ssh -o ServerAliveInterval=60 -o ServerAliveCountMax=3 ec2-user@mgmt-rancher` assuming you've
-   provided your SSH key in `extra-vars.yml` at the beginning.
+   provided your SSH key in `extra_vars.yml` at the beginning.
    When separate clusters are used for AI workload and observability, you can ssh into the VM via `ssh -o ServerAliveInterval=60 -o ServerAliveCountMax=3 ec2-user@suse-ai` or `ssh -o ServerAliveInterval=60 -o ServerAliveCountMax=3 ec2-user@suse-observability`
 
 Happy AI'ing!
 
 Note: The AWS based private AI stack supports multinode cluster and also supports both SLES or SLE-Micro based AMI.
 
-# How Cleanup/Destroy The Virtualized Private AI Stack <a name="setup_howto_cleanup">
+# How To Clean Up/Destroy The Virtualized Private AI Stack <a name="setup_howto_cleanup">
 
 To clean the local environment, run
 

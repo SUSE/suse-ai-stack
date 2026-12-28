@@ -117,7 +117,7 @@
     fi
 
 
-- name: Wait for {{ cluster_name }} cluster to be imported succesfully
+- name: Wait for {{ cluster_name }} cluster to be imported successfully
   shell: |
     max_retries=6
     delay=30

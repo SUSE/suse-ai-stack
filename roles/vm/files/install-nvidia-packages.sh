@@ -2,7 +2,7 @@
 
 # This script installs the latest version of the nvidia driver packages.
 # If the latest version of nvidia-compute-utils-G06 fails to install,
-# then fallsback to a version that is known to work.
+# then falls back to a version that is known to work.
 # Pre-Req: Intended nvidia repositories are configured which is setup by the playbook.
 
 source /etc/os-release

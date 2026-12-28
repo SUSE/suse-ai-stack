@@ -51,7 +51,7 @@ enable_open_webui: true
 # flag to enable deployment of open-webui-mcpo
 enable_open_webui_mcpo: true
 
-#Flag to indicate whether ollama should be installed seperately or part of the open-webui
+#Flag to indicate whether ollama should be installed separately or as part of the open-webui
 ollama_deploy_separately: true
 
 
