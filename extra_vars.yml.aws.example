@@ -3,7 +3,7 @@
 #######################
 
 #
-# SUSE Product Registrion Information. Make sure the registration is activated
+# SUSE Product Registration Information. Make sure the registration is activated
 # in https://scc.suse.com
 #
 #registration_email: <your SCC registration email here>
@@ -130,7 +130,7 @@ aws_image_ami_account_number: amazon
 # SUSE Open WebUI host name.
 #
 # NOTE: when using letsEncrypt TLS source. The host name must be a
-# fully-qualified domain name, and it must be resolveable via a public DNS.
+# fully-qualified domain name, and it must be resolvable via a public DNS.
 #
 #open_webui_hostname: suse-ollama-webui
 
@@ -174,7 +174,7 @@ aws_image_ami_account_number: amazon
 # "letsEncrypt", and "secret".
 #
 # NOTE: when using letsEncrypt as source. The DNS record for the WebUI
-# endpoint public be public and it must be reacheable from the internet.
+# endpoint must be public and it must be reachable from the internet.
 #
 # By default, the TLS source is "suse-private-ai", which is self-signed
 # certificate.

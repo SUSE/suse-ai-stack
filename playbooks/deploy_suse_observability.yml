@@ -8,7 +8,7 @@
   hosts: rke2_servers[0]
   tasks:
     - block:
-      - name: Set AI and Observabilty IP
+      - name: Set AI and Observability IP
         set_fact:
           suse_ai_vm_ip: "{{ hostvars['localhost']['suse_ai_vm_ip'] | default(hostvars['localhost']['vm_ip']) }}"
           suse_observability_vm_ip: "{{ hostvars['localhost']['suse_observability_vm_ip'] | default(hostvars['localhost']['vm_ip']) }}"

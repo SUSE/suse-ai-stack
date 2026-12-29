@@ -56,7 +56,7 @@
         [all:vars]
         ansible_user="{{ vm_ansible_user | default('ai') }}"
 
-  - name: Save cp extra vars for suse observaiblity cluster
+  - name: Save cp extra vars for suse observability cluster
     copy:
       dest: "../suse-observability_extra_vars.yml"
       content: |

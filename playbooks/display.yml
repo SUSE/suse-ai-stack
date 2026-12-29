@@ -10,7 +10,7 @@
   hosts: localhost
   connection: local
   tasks:
-    - name: Read suse observabiltiy admin password
+    - name: Read suse observability admin password
       ansible.builtin.slurp:
         src: "../suse_observability_admin_password.txt"
       register: suse_observability_admin_password_file_contents
